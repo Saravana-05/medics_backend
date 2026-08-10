@@ -16,6 +16,7 @@ jobs:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USERNAME }}
           key: ${{ secrets.EC2_SSH_KEY }}
+
           script: |
             set -e
 
@@ -41,8 +42,21 @@ jobs:
             echo "Checking FastAPI service..."
             sudo systemctl is-active --quiet medics-backend
 
-            echo "Checking API..."
-            curl -f http://127.0.0.1:8000/docs > /dev/null
+            echo "Waiting for FastAPI..."
+
+            for i in {1..30}; do
+              if curl -fsS http://127.0.0.1:8000/docs > /dev/null; then
+                echo "FastAPI is ready!"
+                break
+              fi
+
+              echo "FastAPI not ready yet... attempt $i/30"
+              sleep 2
+            done
+
+            echo "Final API health check..."
+
+            curl -fsS http://127.0.0.1:8000/docs > /dev/null
 
             echo "================================"
             echo "Deployment successful!"
