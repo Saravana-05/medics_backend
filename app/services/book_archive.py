@@ -9,7 +9,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from app.core.config import BASE_DIR, DATA_DIR, PROFILE_DB
 from app.services.book_service import (
     BOOK_CODE, _active_lock, _normalize_company_code, _verify_company_code, company_path,
-    connect_existing, ensure_profile_schema, get_book, list_books, wait_for_book_connections,
+    connect_existing, ensure_profile_schema, get_book, wait_for_book_connections,
 )
 
 
@@ -43,28 +43,30 @@ def archive_path(book_code, target_drive=None):
     return path
 
 
+def _validate_member_name(name, database, seen):
+    parts = name.split("/")
+    if any(
+        part in ("", ".", "..") or part.endswith((".", " "))
+        or re.search(r'[<>:"\\|?*\x00-\x1f]', part) or PureWindowsPath(part).is_reserved()
+        for part in parts
+    ):
+        raise ValueError("Backup contains an invalid file name")
+    key = name.casefold()
+    if key in seen:
+        raise ValueError("Backup contains duplicate file names")
+    if key in {database.casefold() + suffix for suffix in ("-wal", "-shm", "-journal")}:
+        raise ValueError("Backup contains SQLite sidecar files")
+    seen.add(key)
+
+
 def _zip_members(archive, book_code):
     seen = set()
     database = f"{book_code}.db"
     for member in archive.infolist():
-        name = member.filename.rstrip("/")
-        parts = name.split("/")
-        if any(
-            part in ("", ".", "..") or part.endswith((".", " "))
-            or re.search(r'[<>:"\\|?*\x00-\x1f]', part) or PureWindowsPath(part).is_reserved()
-            for part in parts
-        ):
-            raise ValueError("Backup contains an invalid file name")
-        key = name.casefold()
-        if key in seen:
-            raise ValueError("Backup contains duplicate file names")
-        if key in {database.casefold() + suffix for suffix in ("-wal", "-shm", "-journal")}:
-            raise ValueError("Backup contains SQLite sidecar files")
-        seen.add(key)
+        _validate_member_name(member.filename.rstrip("/"), database, seen)
     if database not in archive.namelist() or archive.getinfo(database).is_dir():
         raise ValueError("Backup does not contain the expected book database")
-    if archive.testzip() is not None:
-        raise ValueError("Backup failed ZIP integrity verification")
+    _verified_zip(archive)
     return database
 
 
@@ -80,82 +82,154 @@ def _company_metadata(path, book_code, *, verify_integrity=True):
     return dict(rows[0])
 
 
-def _backup_book(book, target_drive):
-    code = book["book_code"]
-    source = company_path(book)
-    destination = archive_path(code, target_drive)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=destination.parent) as temp:
-        staging = Path(temp)
-        snapshot = staging / source.name
-        with closing(connect_existing(source, "ro")) as connection:
-            with closing(sqlite3.connect(snapshot)) as copy:
-                connection.backup(copy)
-        _company_metadata(snapshot, code)
-        draft = staging / destination.name
-        with ZipFile(draft, "w", ZIP_DEFLATED) as archive:
-            archive.write(snapshot, f"{code}.db")
-            folder = source.parent.resolve()
-            for item in folder.rglob("*"):
-                if item.resolve() != item:
-                    raise ValueError("Book folder contains a link that cannot be backed up")
-                relative = item.relative_to(folder)
-                if relative.as_posix().casefold() in {
-                    source.name.casefold() + suffix for suffix in ("", "-wal", "-shm", "-journal")
-                }:
-                    continue
-                archive.write(item, relative.as_posix())
-        with ZipFile(draft) as archive:
-            _zip_members(archive, code)
-        draft.replace(destination)
-    return {"book_code": code, "backup_zip_path": str(destination)}
+def _snapshot_database(source, destination):
+    with closing(connect_existing(source, "ro")) as connection:
+        with closing(sqlite3.connect(destination)) as copy:
+            connection.backup(copy)
+
+
+def _write_book(archive, source, code, staging, prefix=""):
+    snapshot = staging / f"{code}.db"
+    _snapshot_database(source, snapshot)
+    _company_metadata(snapshot, code)
+    archive.write(snapshot, prefix + snapshot.name)
+    folder = source.parent.resolve()
+    sidecars = {source.name.casefold() + suffix for suffix in ("", "-wal", "-shm", "-journal")}
+    for item in folder.rglob("*"):
+        if item.resolve() != item:
+            raise ValueError("Book folder contains a link that cannot be backed up")
+        relative = item.relative_to(folder).as_posix()
+        if relative.casefold() not in sidecars:
+            archive.write(item, prefix + relative)
+    snapshot.unlink()
+
+
+def _verified_zip(archive):
+    if archive.testzip() is not None:
+        raise ValueError("Backup failed ZIP integrity verification")
 
 
 def backup_book(book_code, target_drive=None):
     with _active_lock, closing(connect_existing(PROFILE_DB, "ro")) as registry:
-        return _backup_book(get_book(registry, book_code), target_drive)
+        book = get_book(registry, book_code)
+        destination = archive_path(book_code, target_drive)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=destination.parent) as temp:
+            stage = Path(temp)
+            draft = stage / destination.name
+            with ZipFile(draft, "w", ZIP_DEFLATED) as archive:
+                _write_book(archive, company_path(book), book_code, stage)
+            with ZipFile(draft) as archive:
+                _zip_members(archive, book_code)
+            draft.replace(destination)
+    return {"book_code": book_code, "backup_zip_path": str(destination)}
 
 
 def backup_all_books(target_drive=None):
-    backup_root(target_drive)
-    backups, failed = [], []
-    with _active_lock:
-        for book in list_books(include_deleted=True):
-            try:
-                backups.append(_backup_book(book, target_drive))
-            except (OSError, ValueError, sqlite3.DatabaseError, BadZipFile) as error:
-                failed.append({"book_code": book["book_code"], "detail": str(error)})
-    return {"backups": backups, "failed": failed}
+    label = "All" + source_drive()
+    destination = backup_root(target_drive) / label / f"{label}.zip"
+    if destination.resolve() != destination:
+        raise ValueError("Invalid backup location")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with _active_lock, TemporaryDirectory(dir=destination.parent) as temp:
+        stage = Path(temp)
+        draft = stage / destination.name
+        # Prevent book registration changes while taking the registry and Data snapshots.
+        with closing(connect_existing(PROFILE_DB)) as registry, registry:
+            registry.execute("BEGIN IMMEDIATE")
+            profile_snapshot = stage / "Profile.db"
+            _snapshot_database(PROFILE_DB, profile_snapshot)
+            with ZipFile(draft, "w", ZIP_DEFLATED) as archive:
+                archive.write(profile_snapshot, "Profile.db")
+                for folder in sorted(DATA_DIR.glob("*")):
+                    code = folder.name
+                    if not BOOK_CODE.fullmatch(code) or not folder.is_dir():
+                        continue
+                    database = folder / f"{code}.db"
+                    if folder.resolve() != DATA_DIR.resolve() / code or database.resolve() != folder.resolve() / database.name:
+                        raise ValueError(f"Invalid database location for book {code}")
+                    _write_book(archive, database, code, stage, prefix=f"Data/{code}/")
+                    count += 1
+        with ZipFile(draft) as archive:
+            _verified_zip(archive)
+        draft.replace(destination)
+    return {"backup_zip_path": str(destination), "book_count": count}
 
 
-def _backup_files(target_drive):
+def _backup_files(target_drive, mode):
     root = backup_root(target_drive)
-    pattern = re.compile(r"([0-9]{2}-[0-9]{2}-[0-9]{3,})[A-Z]")
-    for folder in sorted(root.glob("*")):
-        match = pattern.fullmatch(folder.name)
-        if not match or not folder.is_dir() or folder.resolve() != folder:
+    if not root.is_dir():
+        return
+
+    for folder in sorted(root.iterdir()):
+        if not folder.is_dir() or folder.resolve() != folder:
             continue
-        path = folder / (folder.name + ".zip")
-        if path.is_file() and path.resolve() == path:
-            yield match[1], path
+        if mode == "all":
+            if not folder.name.casefold().startswith("all"):
+                continue
+            code = None
+            pattern = "All*.zip"
+        else:
+            match = re.fullmatch(r"([0-9]{2}-[0-9]{2}-[0-9]{3,})[A-Z]", folder.name, re.IGNORECASE)
+            if not match:
+                continue
+            code = match[1]
+            pattern = "*.zip"
+        for path in sorted(folder.glob(pattern, case_sensitive=False)):
+            if path.is_file() and path.resolve() == path:
+                yield code, path
 
 
-def list_backups(target_drive=None):
+def _copy_member(archive, member, destination):
+    with archive.open(member) as source, destination.open("wb") as copy:
+        shutil.copyfileobj(source, copy)
+
+
+def list_backups(target_drive=None, mode="local"):
     backups = []
-    for code, path in _backup_files(target_drive):
-        backup = {"book_code": code, "backup_zip_path": str(path)}
+    for code, path in _backup_files(target_drive, mode):
         try:
             with TemporaryDirectory() as temp, ZipFile(path) as archive:
-                database = Path(temp) / f"{code}.db"
-                with archive.open(database.name) as member, database.open("wb") as copy:
-                    shutil.copyfileobj(member, copy)
-                metadata = _company_metadata(database, code, verify_integrity=False)
-                backup.update(company_name=metadata["company_name"], financial_year=metadata["financial_year"])
+                stage = Path(temp)
+                if mode == "all":
+                    profile = stage / "Profile.db"
+                    _copy_member(archive, "Profile.db", profile)
+                    members = set(archive.namelist())
+                    with closing(connect_existing(profile, "ro")) as registry:
+                        rows = registry.execute(
+                            "SELECT company_name, financial_year, short_code, book_code FROM books"
+                        ).fetchall()
+                    books = [
+                        dict(row) for row in rows
+                        if BOOK_CODE.fullmatch(row["book_code"])
+                        and f'Data/{row["book_code"]}/{row["book_code"]}.db' in members
+                    ]
+                else:
+                    database = stage / f"{code}.db"
+                    _copy_member(archive, database.name, database)
+                    books = [_company_metadata(database, code, verify_integrity=False)]
         except (BadZipFile, KeyError, OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
-            # Keep the filename visible if this archive cannot provide a label.
-            pass
-        backups.append(backup)
-    return backups
+            # An unreadable archive must not prevent other backups from being listed.
+            continue
+        backups.extend({**book, "backup_zip_path": str(path), "mode": mode} for book in books)
+    return sorted(backups, key=lambda book: (book["company_name"].casefold(), book["financial_year"], book["book_code"]))
+
+
+def _is_corrupt_database(error):
+    return (getattr(error, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
+def _prepare_database_replacement(destination, *, allow_corrupt=False):
+    try:
+        with closing(connect_existing(destination)) as connection:
+            if connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise ValueError("The current book database is busy")
+    except sqlite3.DatabaseError as error:
+        if not allow_corrupt or not _is_corrupt_database(error):
+            raise
+    if any(Path(str(destination) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("The current book database has open SQLite files")
 
 
 def restore_book(book_code, target_drive=None):
@@ -167,59 +241,105 @@ def restore_book(book_code, target_drive=None):
         if not destination.is_file() or company_path(book).resolve() != destination.resolve():
             raise ValueError("The active book must be stored in its Data folder")
         wait_for_book_connections(book_code)
+        backup = archive_path(book_code, target_drive)
         with TemporaryDirectory(dir=destination.parent) as temp:
-            with ZipFile(archive_path(book_code, target_drive)) as archive:
+            with ZipFile(backup) as archive:
                 member = _zip_members(archive, book_code)
                 restored = Path(archive.extract(member, temp))
             metadata = _company_metadata(restored, book_code)
             for key in ("company_name", "financial_year", "short_code"):
                 if metadata[key] != book[key]:
                     raise ValueError("Backup belongs to a different company or financial year")
-            with closing(connect_existing(destination)) as connection:
-                if connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-                    raise ValueError("The current book database is busy")
-            if any(Path(str(destination) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
-                raise ValueError("The current book database has open SQLite files")
+            _prepare_database_replacement(destination)
             restored.replace(destination)
     return metadata
 
 
-def restore_create_book(backup_zip_path):
+def _extract_selected_book(archive, code, mode, stage):
+    database = f"{code}.db"
+    if mode == "local":
+        _zip_members(archive, code)
+        members = [(member, member.filename) for member in archive.infolist()]
+    else:
+        prefix = f"Data/{code}/"
+        members = [
+            (member, member.filename[len(prefix):])
+            for member in archive.infolist()
+            if member.filename.startswith(prefix) and member.filename != prefix
+        ]
+    seen = set()
+    for member, relative in members:
+        name = relative.rstrip("/")
+        _validate_member_name(name, database, seen)
+        destination = stage.joinpath(*name.split("/"))
+        if member.is_dir():
+            destination.mkdir(parents=True, exist_ok=True)
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            _copy_member(archive, member, destination)
+    restored = stage / database
+    if not restored.is_file():
+        raise ValueError("Backup does not contain the selected book")
+    return restored
+
+
+def restore_create_book(backup_zip_path, mode, book_code):
     supplied = Path(backup_zip_path)
-    match = re.fullmatch(r"([0-9]{2}-[0-9]{2}-[0-9]{3,})[A-Z]", supplied.stem)
-    if not match or not supplied.is_absolute() or supplied.suffix != ".zip":
-        raise ValueError("Select a backup from the backup list")
-    code = match[1]
-    approved = {str(path) for _, path in _backup_files(PureWindowsPath(backup_zip_path).drive)}
-    if str(supplied) not in approved:
-        raise ValueError("Select a backup from the backup list")
+    if not BOOK_CODE.fullmatch(book_code) or not supplied.is_absolute():
+        raise ValueError("Select a book from the backup list")
+    approved = any(
+        path == supplied and (mode == "all" or code == book_code)
+        for code, path in _backup_files(PureWindowsPath(backup_zip_path).drive, mode)
+    )
+    if not approved:
+        raise ValueError("Select a book from the backup list")
 
     ensure_profile_schema()
-    folder = DATA_DIR / code
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    folder = DATA_DIR / book_code
     with _active_lock, TemporaryDirectory(dir=DATA_DIR) as temp:
-        stage = Path(temp) / code
+        stage = Path(temp) / "book"
+        previous = Path(temp) / "previous"
         stage.mkdir()
         with ZipFile(supplied) as archive:
-            member = _zip_members(archive, code)
-            archive.extractall(stage)
-        metadata = _company_metadata(stage / member, code)
+            restored = _extract_selected_book(archive, book_code, mode, stage)
+        metadata = _company_metadata(restored, book_code)
+        wait_for_book_connections(book_code)
         published = False
         try:
             with closing(connect_existing(PROFILE_DB)) as registry, registry:
                 registry.execute("BEGIN IMMEDIATE")
                 existing = registry.execute(
-                    "SELECT company_name, is_deleted FROM books WHERE book_code = ?", (code,)
+                    "SELECT company_name, database_path FROM books WHERE book_code = ?", (book_code,)
                 ).fetchone()
-                if folder.exists() or folder.is_symlink() or (existing and not existing["is_deleted"]):
-                    raise FileExistsError("This book already exists. Use Restore Current Backup to overwrite it.")
-                if existing and existing["company_name"] != metadata["company_name"]:
-                    raise FileExistsError("This book code belongs to a different company")
+                destination = folder / restored.name
+                if folder.resolve() != DATA_DIR.resolve() / book_code or destination.resolve() != folder.resolve() / restored.name:
+                    raise ValueError("Book database is outside the data directory")
+                if existing:
+                    if existing["company_name"].casefold() != metadata["company_name"].casefold():
+                        raise FileExistsError("This book code belongs to a different company")
+                    registered = Path(existing["database_path"] or "")
+                    if registered.is_file() and registered.resolve() != destination.resolve():
+                        raise ValueError("The existing book is stored outside its Data folder")
                 try:
                     company_code = _normalize_company_code(metadata["short_code"])
                 except ValueError:
-                    company_code = code.rsplit("-", 1)[-1]
+                    company_code = book_code.rsplit("-", 1)[-1]
                 _verify_company_code(registry, metadata["company_name"], company_code)
+                if folder.exists():
+                    if not folder.is_dir():
+                        raise ValueError("Book folder is not a directory")
+                    if destination.is_file():
+                        try:
+                            current = _company_metadata(destination, book_code, verify_integrity=False)
+                        except sqlite3.DatabaseError as error:
+                            if not _is_corrupt_database(error):
+                                raise
+                        else:
+                            if current["company_name"].casefold() != metadata["company_name"].casefold():
+                                raise FileExistsError("This book folder belongs to a different company")
+                        _prepare_database_replacement(destination, allow_corrupt=True)
+                    folder.rename(previous)
                 stage.rename(folder)
                 published = True
                 registry.execute(
@@ -228,10 +348,12 @@ def restore_create_book(backup_zip_path):
                     "company_name=excluded.company_name, financial_year=excluded.financial_year, "
                     "short_code=excluded.short_code, database_path=excluded.database_path, is_deleted=0",
                     (*[metadata[key] for key in ("company_name", "financial_year", "short_code", "book_code")],
-                     str(folder / member)),
+                     str(destination)),
                 )
         except Exception:
             if published:
                 folder.rename(stage)
+            if previous.exists():
+                previous.rename(folder)
             raise
     return metadata
