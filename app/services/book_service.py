@@ -1,132 +1,268 @@
-
-import sqlite3
+from contextlib import closing, contextmanager
+from pathlib import Path
+import re
 import shutil
-from contextlib import closing
+import sqlite3
+from threading import Condition, RLock
+from uuid import uuid4
 
-from app.core.config import TEMPLATE_DB, PROFILE_DB, DATA_DIR
+from app.core.config import DATA_DIR, PROFILE_DB, TEMPLATE_DB
 
 
-def generate_book_code(financial_year):
-    parts = financial_year.strip().split("-")
+BOOK_FIELDS = "id, company_name, financial_year, short_code, book_code, database_path"
+BOOK_COLUMNS = f"{BOOK_FIELDS}, created_at, is_deleted"
+BOOK_CODE = re.compile(r"[0-9]{2}-[0-9]{2}-[0-9]{3,}")
+_active_lock = RLock()
+_connection_idle = Condition(_active_lock)
+_book_connections = {}
+_active_code = None
 
-    if len(parts) != 2 or not all(
-        part.isdigit() and len(part) == 4 for part in parts
-    ):
+
+def connect_existing(path, mode="rw", *, check_same_thread=True):
+    uri = Path(path).absolute().as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file:////" + uri[len("file://"):]
+    connection = sqlite3.connect(f"{uri}?mode={mode}", uri=True, check_same_thread=check_same_thread)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+def ensure_profile_schema():
+    with closing(connect_existing(PROFILE_DB)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(books)")}
+        if "is_deleted" not in columns:
+            connection.execute("ALTER TABLE books ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
+            if "hidden" in columns:
+                connection.execute("UPDATE books SET is_deleted = 1 WHERE hidden = 1")
+
+
+def _normalize_company_code(short_code):
+    if not re.fullmatch(r"[0-9]+", short_code) or not short_code.strip("0"):
+        raise ValueError("Company code must be a positive number")
+    return short_code.lstrip("0").zfill(3)
+
+
+def generate_book_code(financial_year, short_code):
+    financial_year = financial_year.strip()
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{4}", financial_year):
         raise ValueError("Financial year must be in YYYY-YYYY format")
+    start_year, end_year = financial_year.split("-")
+    return f"{start_year[-2:]}-{end_year[-2:]}-{_normalize_company_code(short_code.strip())}"
 
-    start_year, end_year = parts
-    year_code = f"{start_year[-2:]}-{end_year[-2:]}"
 
-    with closing(sqlite3.connect(PROFILE_DB)) as connection, connection:
-        cursor = connection.cursor()
-
-        cursor.execute(
-            """
-            SELECT book_code
-            FROM books
-            WHERE financial_year = ?
-            """,
-            (financial_year,)
-        )
-
-        existing_codes = cursor.fetchall()
-
-    serial_numbers = []
-
-    for row in existing_codes:
-        code = row[0]
-
+def _verify_company_code(connection, company_name, company_code):
+    # Older books can have a nonnumeric short code. Their suffix identifies the company.
+    name = " ".join(company_name.split()).casefold()
+    for book in connection.execute("SELECT company_name, short_code, book_code FROM books"):
+        registered_name = " ".join(book["company_name"].split()).casefold()
         try:
-            serial_numbers.append(int(code.rsplit("-", 1)[1]))
-        except (ValueError, IndexError):
-            continue
-
-    next_number = max(serial_numbers, default=0) + 1
-
-    return f"{year_code}-{next_number:03d}"
+            registered_code = _normalize_company_code(book["short_code"].strip())
+        except ValueError:
+            registered_code = book["book_code"].rsplit("-", 1)[-1]
+        if registered_code == company_code and registered_name != name:
+            raise FileExistsError(f"Company code {company_code} belongs to {book['company_name']}")
+        if registered_name == name and registered_code != company_code:
+            raise FileExistsError(f"{book['company_name']} uses company code {registered_code}")
 
 
 def create_book(financial_year, company_name, short_code):
-
     financial_year = financial_year.strip()
     company_name = company_name.strip()
     short_code = short_code.strip()
-
     if not company_name or not short_code:
-        raise ValueError("Company name and short code are required")
-
-    if not TEMPLATE_DB.exists():
+        raise ValueError("Company name and company code are required")
+    code = generate_book_code(financial_year, short_code)
+    short_code = code.rsplit("-", 1)[-1]
+    if not TEMPLATE_DB.is_file():
         raise FileNotFoundError("Template database not found")
 
-    if not PROFILE_DB.exists():
-        raise FileNotFoundError("Profile database not found")
-
-    book_code = generate_book_code(financial_year)
-
-    book_folder = DATA_DIR / book_code
-    database_path = book_folder / f"{book_code}.db"
-
-    if book_folder.exists():
-        raise FileExistsError(f"Book folder already exists: {book_code}")
-
-    book_folder.mkdir(parents=True, exist_ok=False)
-
+    ensure_profile_schema()
+    book_folder = None
     try:
-        # Copy the template database
-        shutil.copy2(TEMPLATE_DB, database_path)
-
-        # Insert hospital details into the new database
-        with closing(sqlite3.connect(database_path)) as connection, connection:
-            connection.execute(
-                """
-                INSERT INTO company_info (
-                    company_name,
-                    financial_year,
-                    short_code,
-                    book_code
+        with closing(connect_existing(PROFILE_DB)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            _verify_company_code(connection, company_name, short_code)
+            if connection.execute("SELECT 1 FROM books WHERE book_code = ?", (code,)).fetchone():
+                raise FileExistsError(f"Book {code} already exists")
+            folder = DATA_DIR / code
+            folder.mkdir(parents=True, exist_ok=False)
+            book_folder = folder
+            database_path = folder / f"{code}.db"
+            shutil.copy2(TEMPLATE_DB, database_path)
+            values = (company_name, financial_year, short_code, code)
+            with closing(connect_existing(database_path)) as company, company:
+                company.execute(
+                    "INSERT INTO company_info (company_name, financial_year, short_code, book_code) "
+                    "VALUES (?, ?, ?, ?)", values
                 )
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    company_name,
-                    financial_year,
-                    short_code,
-                    book_code
-                )
+            cursor = connection.execute(
+                "INSERT INTO books (company_name, financial_year, short_code, book_code, database_path, is_deleted) "
+                "VALUES (?, ?, ?, ?, ?, 0)", (*values, str(database_path))
             )
-
-        # Register the hospital in Profile.db
-        with closing(sqlite3.connect(PROFILE_DB)) as connection, connection:
-            connection.execute(
-                """
-                INSERT INTO books (
-                    company_name,
-                    financial_year,
-                    short_code,
-                    book_code,
-                    database_path
-                )
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    company_name,
-                    financial_year,
-                    short_code,
-                    book_code,
-                    str(database_path)
-                )
-            )
-
-        return {
-            "message": "Hospital created successfully",
-            "company_name": company_name,
-            "financial_year": financial_year,
-            "short_code": short_code,
-            "book_code": book_code,
-            "database_path": str(database_path)
-        }
-
+            book = connection.execute(
+                f"SELECT {BOOK_FIELDS} FROM books WHERE id = ?", (cursor.lastrowid,)
+            ).fetchone()
+        return {"message": "Hospital created successfully", **dict(book)}
     except Exception:
-        # Remove the incomplete folder if creation fails
-        shutil.rmtree(book_folder, ignore_errors=True)
+        if book_folder is not None:
+            shutil.rmtree(book_folder, ignore_errors=True)
         raise
+
+
+def list_books(include_deleted=False):
+    ensure_profile_schema()
+    condition = "" if include_deleted else "WHERE is_deleted = 0"
+    with closing(connect_existing(PROFILE_DB, "ro")) as connection:
+        return [dict(row) for row in connection.execute(
+            f"SELECT {BOOK_COLUMNS} FROM books {condition} ORDER BY created_at DESC, id DESC"
+        )]
+
+
+def get_book(connection, book_code):
+    book = connection.execute(
+        f"SELECT {BOOK_COLUMNS} FROM books WHERE book_code = ? AND is_deleted = 0", (book_code,)
+    ).fetchone()
+    if book is None:
+        raise LookupError("Book is unavailable")
+    return dict(book)
+
+
+def company_path(book):
+    code = book["book_code"]
+    if not BOOK_CODE.fullmatch(code):
+        raise ValueError("Invalid book code")
+    if book["database_path"]:
+        stored = Path(book["database_path"])
+        if stored.is_absolute() and stored.name.casefold() == f"{code}.db".casefold() and stored.is_file():
+            return stored
+    path = DATA_DIR / code / f"{code}.db"
+    if path.is_file():
+        return path
+    raise FileNotFoundError("Book database file is unavailable")
+
+
+def _connect_to_book(book_code, *, write=False, check_same_thread=True):
+    ensure_profile_schema()
+    with closing(connect_existing(PROFILE_DB, "ro")) as registry:
+        book = get_book(registry, book_code)
+    connection = connect_existing(
+        company_path(book), "rw" if write else "ro", check_same_thread=check_same_thread
+    )
+    try:
+        row = connection.execute("SELECT 1 FROM company_info WHERE book_code = ?", (book_code,)).fetchone()
+        if row is None:
+            raise ValueError("Company database does not match the selected book")
+    except Exception:
+        connection.close()
+        raise
+    return book, connection
+
+
+@contextmanager
+def company_connection(book_code, *, write=False, check_same_thread=True):
+    with _active_lock:
+        book, connection = _connect_to_book(book_code, write=write, check_same_thread=check_same_thread)
+        _book_connections[book_code] = _book_connections.get(book_code, 0) + 1
+    try:
+        with closing(connection), connection:
+            yield book, connection
+    finally:
+        with _connection_idle:
+            _book_connections[book_code] -= 1
+            if not _book_connections[book_code]:
+                del _book_connections[book_code]
+                _connection_idle.notify_all()
+
+
+def wait_for_book_connections(book_code):
+    with _connection_idle:
+        if not _connection_idle.wait_for(lambda: book_code not in _book_connections, timeout=5):
+            raise OSError("The book database is busy. Try again when the current operation finishes.")
+
+
+def get_active_db_connection(book_code=None):
+    """Return the selected book connection. The caller must close it."""
+    _, connection = _connect_to_book(resolve_active_code(book_code), write=True, check_same_thread=False)
+    return connection
+
+
+def resolve_active_code(book_code=None):
+    with _active_lock:
+        code = _active_code if book_code is None else book_code
+        if not code:
+            raise LookupError("No book is open")
+        return code
+
+
+def open_book(book_code, *, remember=True):
+    global _active_code
+    with _active_lock, company_connection(book_code) as (book, _):
+        if remember:
+            _active_code = book_code
+        return {key: book[key] for key in ("book_code", "company_name", "financial_year", "short_code")}
+
+
+def get_active_book(book_code=None):
+    with _active_lock:
+        try:
+            return open_book(resolve_active_code(book_code), remember=False)
+        except (LookupError, FileNotFoundError, ValueError, sqlite3.DatabaseError):
+            if book_code is None:
+                close_book()
+            return None
+
+
+def close_book(book_code=None):
+    global _active_code
+    with _active_lock:
+        if book_code is None or _active_code == book_code:
+            _active_code = None
+
+
+def delete_book(book_code, hard_delete=False, *, remove_data=False):
+    if not BOOK_CODE.fullmatch(book_code):
+        raise LookupError("Book is unavailable")
+    ensure_profile_schema()
+    with _active_lock:
+        if hard_delete or remove_data:
+            wait_for_book_connections(book_code)
+        folder = DATA_DIR / book_code
+        pending = None
+        try:
+            with closing(connect_existing(PROFILE_DB)) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if hard_delete:
+                    result = connection.execute("DELETE FROM books WHERE book_code = ?", (book_code,))
+                else:
+                    result = connection.execute(
+                        "UPDATE books SET is_deleted = 1 WHERE book_code = ?", (book_code,)
+                    )
+                if not result.rowcount:
+                    raise LookupError("Book is unavailable")
+                if (hard_delete or remove_data) and (folder.exists() or folder.is_symlink()):
+                    if folder.resolve() != DATA_DIR.resolve() / book_code or not folder.is_dir():
+                        raise ValueError("Book folder is outside the data directory or is not a directory")
+                    pending = DATA_DIR / f".deleted-{book_code}-{uuid4().hex}"
+                    folder.rename(pending)
+        except Exception:
+            if pending is not None and pending.exists():
+                pending.rename(folder)
+            raise
+        if _active_code == book_code:
+            close_book()
+        if pending is not None:
+            shutil.rmtree(pending)
+
+
+def safe_delete_record(db_path, table_name, record_id):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", table_name):
+        raise ValueError("Invalid table name")
+    with closing(connect_existing(db_path)) as connection:
+        try:
+            with connection:
+                result = connection.execute(f'DELETE FROM "{table_name}" WHERE id = ?', (record_id,))
+            return bool(result.rowcount)
+        except sqlite3.IntegrityError as error:
+            raise ValueError("Cannot delete: record is referenced by other data") from error

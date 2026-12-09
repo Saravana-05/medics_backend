@@ -1,33 +1,166 @@
-from fastapi import FastAPI
+from contextlib import asynccontextmanager
+import sqlite3
+from zipfile import BadZipFile
+
+from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
-from app.config import settings
 from app.core.config import FRONTEND_ORIGIN
-from app.routers import books, drugs, lab_test_groups, services
+from app.services.book_archive import (
+    backup_all_books, backup_book, list_backups, restore_book, restore_create_book, source_drive,
+)
+from app.services.book_service import (
+    close_book, create_book, delete_book, ensure_profile_schema, get_active_book, list_books, open_book, resolve_active_code,
+)
 
-app = FastAPI(title="Medics Catalog API", version="1.0.0")
 
-frontend_origins = list(dict.fromkeys(settings.cors_origin_list + [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-]))
-if FRONTEND_ORIGIN and FRONTEND_ORIGIN not in frontend_origins:
+@asynccontextmanager
+async def lifespan(app):
+    ensure_profile_schema()
+    yield
+    close_book()
+
+
+app = FastAPI(title="E-Medix Backend", lifespan=lifespan)
+frontend_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+if FRONTEND_ORIGIN:
     frontend_origins.append(FRONTEND_ORIGIN)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=frontend_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
-app.include_router(books.router)
-app.include_router(drugs.router)
-app.include_router(services.router)
-app.include_router(lab_test_groups.router)
+
+class CreateBookRequest(BaseModel):
+    financial_year: str
+    company_name: str
+    short_code: str
 
 
-@app.get("/health", tags=["Health"])
-def health():
-    return {"status": "ok"}
+class OpenBookRequest(BaseModel):
+    book_code: str
+
+
+@app.get("/")
+def home():
+    return {"message": "E-Medix Backend is running successfully"}
+
+
+@app.post("/api/v1/books/create")
+def create_new_book(request: CreateBookRequest):
+    try:
+        return create_book(request.financial_year, request.company_name, request.short_code)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except FileExistsError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except sqlite3.IntegrityError as error:
+        raise HTTPException(status_code=409, detail="Book already exists or conflicts with existing data") from error
+    except (OSError, sqlite3.DatabaseError) as error:
+        raise HTTPException(status_code=500, detail="Book could not be created") from error
+
+
+@app.get("/api/v1/books")
+def available_books():
+    return list_books()
+
+
+@app.get("/api/v1/books/active")
+def active_book(x_book_code: str | None = Header(default=None)):
+    return get_active_book(x_book_code)
+
+
+@app.post("/api/v1/books/close", status_code=204, response_class=Response)
+def close_company_book(x_book_code: str | None = Header(default=None)):
+    close_book(x_book_code)
+    return Response(status_code=204)
+
+
+@app.post("/api/v1/books/open")
+def open_selected_book(request: OpenBookRequest, x_book_code: str | None = Header(default=None)):
+    return open_company_book(request.book_code, x_book_code)
+
+
+@app.post("/api/v1/books/{book_code}/open")
+def open_company_book(book_code: str, x_book_code: str | None = Header(default=None)):
+    try:
+        return open_book(book_code, remember=x_book_code is None)
+    except (LookupError, FileNotFoundError) as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (ValueError, sqlite3.DatabaseError) as error:
+        raise HTTPException(status_code=409, detail="Company database could not be opened") from error
+
+
+@app.delete("/api/v1/books/{book_code}", status_code=204, response_class=Response)
+def delete_company_book(book_code: str, x_book_code: str | None = Header(default=None)):
+    archive_response(require_active_book, book_code, x_book_code)
+    try:
+        delete_book(book_code, hard_delete=True)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (OSError, ValueError, sqlite3.DatabaseError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return Response(status_code=204)
+
+class BackupDrive(BaseModel):
+    target_drive: str | None = None
+
+
+class BookArchiveRequest(BackupDrive, OpenBookRequest):
+    pass
+
+
+class RestoreCreateRequest(BaseModel):
+    backup_zip_path: str
+
+
+def require_active_book(book_code, header):
+    if resolve_active_code(header) != book_code:
+        raise ValueError("Select the book before running this action")
+
+
+def archive_response(action, *args):
+    try:
+        return action(*args)
+    except (LookupError, FileNotFoundError) as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (ValueError, BadZipFile) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except (OSError, sqlite3.DatabaseError) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.get("/api/v1/books/backup-settings")
+def backup_settings():
+    return {"source_drive": archive_response(source_drive)}
+
+
+@app.post("/api/v1/books/backup")
+def backup_current_book(request: BookArchiveRequest, x_book_code: str | None = Header(default=None)):
+    archive_response(require_active_book, request.book_code, x_book_code)
+    return archive_response(backup_book, request.book_code, request.target_drive)
+
+
+@app.post("/api/v1/books/backup-all")
+def backup_all(request: BackupDrive):
+    return archive_response(backup_all_books, request.target_drive)
+
+
+@app.post("/api/v1/books/restore")
+def restore_current_book(request: BookArchiveRequest, x_book_code: str | None = Header(default=None)):
+    archive_response(require_active_book, request.book_code, x_book_code)
+    return archive_response(restore_book, request.book_code, request.target_drive)
+
+
+@app.get("/api/v1/books/backups")
+def available_backups(target_drive: str | None = None):
+    return archive_response(list_backups, target_drive)
+
+
+@app.post("/api/v1/books/restore-create")
+def restore_new_book(request: RestoreCreateRequest):
+    return archive_response(restore_create_book, request.backup_zip_path)
