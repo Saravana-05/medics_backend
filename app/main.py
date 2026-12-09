@@ -3,13 +3,14 @@ import sqlite3
 from typing import Literal
 from zipfile import BadZipFile
 
-from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import FastAPI, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from app.core.config import FRONTEND_ORIGIN
 from app.services.book_archive import (
-    backup_all_books, backup_book, list_backups, restore_book, restore_create_book, source_drive,
+    backup_all_books, backup_book, clear_inspected_archives, inspect_uploaded_backup, list_backups,
+    restore_book, restore_create_book, restore_inspected_backup, source_drive,
 )
 from app.services.book_service import (
     close_book, create_book, delete_book, ensure_profile_schema, get_active_book, list_books, open_book, resolve_active_code,
@@ -19,8 +20,11 @@ from app.services.book_service import (
 @asynccontextmanager
 async def lifespan(app):
     ensure_profile_schema()
-    yield
-    close_book()
+    try:
+        yield
+    finally:
+        close_book()
+        clear_inspected_archives()
 
 
 app = FastAPI(title="E-Medix Backend", lifespan=lifespan)
@@ -117,7 +121,8 @@ class BookArchiveRequest(BackupDrive, OpenBookRequest):
 
 class RestoreCreateRequest(OpenBookRequest):
     mode: Literal["all", "local"]
-    backup_zip_path: str
+    backup_zip_path: str | None = None
+    temp_token: str | None = None
 
 
 def require_active_book(book_code, header):
@@ -163,6 +168,20 @@ def available_backups(target_drive: str | None = None, mode: Literal["all", "loc
     return archive_response(list_backups, target_drive, mode)
 
 
+@app.post("/api/v1/books/backups/inspect")
+def inspect_backup(file: UploadFile):
+    try:
+        return archive_response(inspect_uploaded_backup, file.file, file.filename)
+    except RuntimeError as error:
+        raise HTTPException(status_code=400, detail="ZIP cannot be read") from error
+    finally:
+        file.file.close()
+
+
 @app.post("/api/v1/books/restore-create")
 def restore_new_book(request: RestoreCreateRequest):
+    if bool(request.temp_token) == bool(request.backup_zip_path):
+        raise HTTPException(status_code=400, detail="Select exactly one backup source")
+    if request.temp_token:
+        return archive_response(restore_inspected_backup, request.temp_token, request.mode, request.book_code)
     return archive_response(restore_create_book, request.backup_zip_path, request.mode, request.book_code)
