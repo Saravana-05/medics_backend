@@ -1,0 +1,66 @@
+name: Deploy Medics FastAPI
+
+on:
+  push:
+    branches:
+      - dev
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy to EC2
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+
+          script: |
+            set -e
+
+            echo "================================"
+            echo "Starting Medics Backend Deploy"
+            echo "================================"
+
+            cd /var/www/medics_backend
+
+            echo "Pulling latest code..."
+            git fetch origin dev
+            git reset --hard origin/dev
+
+            echo "Activating Python 3.12 environment..."
+            source venv/bin/activate
+
+            echo "Installing dependencies..."
+            python -m pip install -r requirements.txt
+
+            echo "Running database migrations..."
+            alembic upgrade head
+
+            echo "Restarting FastAPI..."
+            sudo systemctl restart medics-backend
+
+            echo "Checking FastAPI service..."
+            sudo systemctl is-active --quiet medics-backend
+
+            echo "Waiting for FastAPI..."
+
+            for i in {1..30}; do
+              if curl -fsS http://127.0.0.1:8000/docs > /dev/null; then
+                echo "FastAPI is ready!"
+                break
+              fi
+
+              echo "FastAPI not ready yet... attempt $i/30"
+              sleep 2
+            done
+
+            echo "Final API health check..."
+
+            curl -fsS http://127.0.0.1:8000/docs > /dev/null
+
+            echo "================================"
+            echo "Deployment successful!"
+            echo "================================"
