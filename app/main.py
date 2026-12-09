@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import sqlite3
+from typing import Literal
 from zipfile import BadZipFile
 
 from fastapi import FastAPI, Header, HTTPException, Response
@@ -114,7 +115,8 @@ class BookArchiveRequest(BackupDrive, OpenBookRequest):
     pass
 
 
-class RestoreCreateRequest(BaseModel):
+class RestoreCreateRequest(OpenBookRequest):
+    mode: Literal["all", "local"]
     backup_zip_path: str
 
 
@@ -128,7 +130,7 @@ def archive_response(action, *args):
         return action(*args)
     except (LookupError, FileNotFoundError) as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
-    except (ValueError, BadZipFile) as error:
+    except (ValueError, BadZipFile, KeyError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except (OSError, sqlite3.DatabaseError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -157,10 +159,10 @@ def restore_current_book(request: BookArchiveRequest, x_book_code: str | None = 
 
 
 @app.get("/api/v1/books/backups")
-def available_backups(target_drive: str | None = None):
-    return archive_response(list_backups, target_drive)
+def available_backups(target_drive: str | None = None, mode: Literal["all", "local"] = "local"):
+    return archive_response(list_backups, target_drive, mode)
 
 
 @app.post("/api/v1/books/restore-create")
 def restore_new_book(request: RestoreCreateRequest):
-    return archive_response(restore_create_book, request.backup_zip_path)
+    return archive_response(restore_create_book, request.backup_zip_path, request.mode, request.book_code)
