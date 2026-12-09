@@ -1,9 +1,13 @@
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Lock
+from time import monotonic
+from uuid import uuid4
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from app.core.config import BASE_DIR, DATA_DIR, PROFILE_DB
@@ -11,6 +15,11 @@ from app.services.book_service import (
     BOOK_CODE, _active_lock, _normalize_company_code, _verify_company_code, company_path,
     connect_existing, ensure_profile_schema, get_book, wait_for_book_connections,
 )
+
+
+_inspected = {}
+_inspected_lock = Lock()
+_inspection_lifetime = 30 * 60
 
 
 def source_drive():
@@ -91,7 +100,7 @@ def _snapshot_database(source, destination):
 def _write_book(archive, source, code, staging, prefix=""):
     snapshot = staging / f"{code}.db"
     _snapshot_database(source, snapshot)
-    _company_metadata(snapshot, code)
+    metadata = _company_metadata(snapshot, code)
     archive.write(snapshot, prefix + snapshot.name)
     folder = source.parent.resolve()
     sidecars = {source.name.casefold() + suffix for suffix in ("", "-wal", "-shm", "-journal")}
@@ -102,6 +111,22 @@ def _write_book(archive, source, code, staging, prefix=""):
         if relative.casefold() not in sidecars:
             archive.write(item, prefix + relative)
     snapshot.unlink()
+    return metadata["company_name"]
+
+
+def _publish_backup(draft, destination, companies):
+    now = datetime.now().astimezone()
+    names = ", ".join(sorted(set(companies), key=str.casefold)) or "No books"
+    readme = draft.parent / "ReadMe.txt"
+    readme.write_text(
+        f"Backup Date: {now.date()}\n"
+        f"Backup Time: {now.isoformat(timespec='seconds').split('T', 1)[1]}\n"
+        f"Source Drive: {source_drive()}:\n"
+        f"Company Name(s): {names}\n",
+        encoding="utf-8",
+    )
+    draft.replace(destination)
+    readme.replace(destination.parent / readme.name)
 
 
 def _verified_zip(archive):
@@ -118,20 +143,20 @@ def backup_book(book_code, target_drive=None):
             stage = Path(temp)
             draft = stage / destination.name
             with ZipFile(draft, "w", ZIP_DEFLATED) as archive:
-                _write_book(archive, company_path(book), book_code, stage)
+                company = _write_book(archive, company_path(book), book_code, stage)
             with ZipFile(draft) as archive:
                 _zip_members(archive, book_code)
-            draft.replace(destination)
+            _publish_backup(draft, destination, [company])
     return {"book_code": book_code, "backup_zip_path": str(destination)}
 
 
 def backup_all_books(target_drive=None):
-    label = "All" + source_drive()
-    destination = backup_root(target_drive) / label / f"{label}.zip"
+    drive = source_drive()
+    destination = backup_root(target_drive) / f"AllBack{drive}" / f"All{drive}.zip"
     if destination.resolve() != destination:
         raise ValueError("Invalid backup location")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    count = 0
+    companies = []
     with _active_lock, TemporaryDirectory(dir=destination.parent) as temp:
         stage = Path(temp)
         draft = stage / destination.name
@@ -149,12 +174,11 @@ def backup_all_books(target_drive=None):
                     database = folder / f"{code}.db"
                     if folder.resolve() != DATA_DIR.resolve() / code or database.resolve() != folder.resolve() / database.name:
                         raise ValueError(f"Invalid database location for book {code}")
-                    _write_book(archive, database, code, stage, prefix=f"Data/{code}/")
-                    count += 1
+                    companies.append(_write_book(archive, database, code, stage, prefix=f"Data/{code}/"))
         with ZipFile(draft) as archive:
             _verified_zip(archive)
-        draft.replace(destination)
-    return {"backup_zip_path": str(destination), "book_count": count}
+        _publish_backup(draft, destination, companies)
+    return {"backup_zip_path": str(destination), "book_count": len(companies)}
 
 
 def _backup_files(target_drive, mode):
@@ -162,7 +186,7 @@ def _backup_files(target_drive, mode):
     if not root.is_dir():
         return
 
-    for folder in sorted(root.iterdir()):
+    for folder in sorted(root.iterdir(), key=lambda path: (not path.name.casefold().startswith("allback"), path.name.casefold())):
         if not folder.is_dir() or folder.resolve() != folder:
             continue
         if mode == "all":
@@ -186,34 +210,103 @@ def _copy_member(archive, member, destination):
         shutil.copyfileobj(source, copy)
 
 
+def _archived_books(archive, mode, code=None):
+    with TemporaryDirectory() as temp:
+        stage = Path(temp)
+        if mode == "local":
+            database = stage / f"{code}.db"
+            _copy_member(archive, database.name, database)
+            return [_company_metadata(database, code, verify_integrity=False)]
+
+        profile = stage / "Profile.db"
+        _copy_member(archive, profile.name, profile)
+        members = {member.filename for member in archive.infolist() if not member.is_dir()}
+        with closing(connect_existing(profile, "ro")) as registry:
+            rows = registry.execute(
+                "SELECT company_name, financial_year, short_code, book_code FROM books"
+            ).fetchall()
+        return [
+            dict(row) for row in rows
+            if BOOK_CODE.fullmatch(row["book_code"])
+            and f'Data/{row["book_code"]}/{row["book_code"]}.db' in members
+        ]
+
+
 def list_backups(target_drive=None, mode="local"):
     backups = []
     for code, path in _backup_files(target_drive, mode):
         try:
-            with TemporaryDirectory() as temp, ZipFile(path) as archive:
-                stage = Path(temp)
-                if mode == "all":
-                    profile = stage / "Profile.db"
-                    _copy_member(archive, "Profile.db", profile)
-                    members = set(archive.namelist())
-                    with closing(connect_existing(profile, "ro")) as registry:
-                        rows = registry.execute(
-                            "SELECT company_name, financial_year, short_code, book_code FROM books"
-                        ).fetchall()
-                    books = [
-                        dict(row) for row in rows
-                        if BOOK_CODE.fullmatch(row["book_code"])
-                        and f'Data/{row["book_code"]}/{row["book_code"]}.db' in members
-                    ]
-                else:
-                    database = stage / f"{code}.db"
-                    _copy_member(archive, database.name, database)
-                    books = [_company_metadata(database, code, verify_integrity=False)]
+            with ZipFile(path) as archive:
+                books = _archived_books(archive, mode, code)
         except (BadZipFile, KeyError, OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
             # An unreadable archive must not prevent other backups from being listed.
             continue
         backups.extend({**book, "backup_zip_path": str(path), "mode": mode} for book in books)
     return sorted(backups, key=lambda book: (book["company_name"].casefold(), book["financial_year"], book["book_code"]))
+
+
+def _expire_inspected_archives():
+    now = monotonic()
+    for token, upload in list(_inspected.items()):
+        if upload[0] <= now:
+            del _inspected[token]
+            upload[1].cleanup()
+
+
+def clear_inspected_archives():
+    with _inspected_lock:
+        for _, folder, _, _ in _inspected.values():
+            folder.cleanup()
+        _inspected.clear()
+
+
+def inspect_uploaded_backup(file, filename):
+    if not filename or PureWindowsPath(filename).suffix.lower() != ".zip":
+        raise ValueError("Choose a ZIP backup file")
+    folder = TemporaryDirectory(prefix="emedix-restore-")
+    try:
+        path = Path(folder.name) / "backup.zip"
+        with path.open("wb") as output:
+            shutil.copyfileobj(file, output)
+        with ZipFile(path) as archive:
+            names = archive.namelist()
+            if "Profile.db" in names and any(name.startswith("Data/") for name in names):
+                mode = "all"
+                _verified_zip(archive)
+                books = _archived_books(archive, mode)
+            else:
+                codes = [name[:-3] for name in names if name.endswith(".db") and BOOK_CODE.fullmatch(name[:-3])]
+                if len(codes) != 1:
+                    raise ValueError("ZIP is not an All Backup or a single-book backup")
+                mode = "local"
+                _zip_members(archive, codes[0])
+                books = _archived_books(archive, mode, codes[0])
+        if not books:
+            raise ValueError("ZIP contains no restorable books")
+        token = uuid4().hex
+        with _inspected_lock:
+            _expire_inspected_archives()
+            _inspected[token] = (monotonic() + _inspection_lifetime, folder, mode, {book["book_code"] for book in books})
+    except BaseException:
+        folder.cleanup()
+        raise
+    return {
+        "mode": mode, "books": books, "temp_token": token, "filename": PureWindowsPath(filename).name,
+    }
+
+
+def restore_inspected_backup(token, mode, book_code):
+    with _inspected_lock:
+        _expire_inspected_archives()
+        upload = _inspected.get(token)
+        if upload is None:
+            raise FileNotFoundError("This browsed ZIP is no longer available. Browse for it again.")
+        _, folder, inspected_mode, codes = upload
+        if mode != inspected_mode or book_code not in codes:
+            raise ValueError("Select a book from the browsed ZIP")
+        del _inspected[token]
+    with folder:
+        return _restore_selected_book(Path(folder.name) / "backup.zip", mode, book_code)
 
 
 def _is_corrupt_database(error):
@@ -293,7 +386,10 @@ def restore_create_book(backup_zip_path, mode, book_code):
     )
     if not approved:
         raise ValueError("Select a book from the backup list")
+    return _restore_selected_book(supplied, mode, book_code)
 
+
+def _restore_selected_book(supplied, mode, book_code):
     ensure_profile_schema()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     folder = DATA_DIR / book_code
