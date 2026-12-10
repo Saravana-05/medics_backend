@@ -1,0 +1,249 @@
+{
+  "doctors": [
+    "Dr. Anand",
+    "Dr. Chandrasekar",
+    "Dr.Sharmila"
+  ],
+  "anand": [
+    {
+      "token": 1,
+      "time": "09:00 AM",
+      "status": "treated",
+      "statusLabel": "Treated",
+      "patient": "Arjun Menon",
+      "session": "Session 1"
+    },
+    {
+      "token": 2,
+      "time": "09:15 AM",
+      "status": "treated",
+      "statusLabel": "Treated",
+      "patient": "Priya Nair",
+      "session": "Session 1"
+    },
+    {
+      "token": 3,
+      "time": "09:30 AM",
+      "status": "treated",
+      "statusLabel": "Treated",
+      "patient": "Karthik Raman",
+      "session": "Session 1"
+    },
+    {
+      "token": 4,
+      "time": "09:45 AM",
+      "status": "parked",
+      "statusLabel": "Parked",
+      "patient": "Meera Iyer",
+      "session": "Session 1"
+    },
+    {
+      "token": 5,
+      "time": "10:00 AM",
+      "status": "treated",
+      "statusLabel": "Treated",
+      "patient": "Rahul Shah",
+      "session": "Session 1"
+    },
+    {
+      "token": 6,
+      "time": "10:15 AM",
+      "status": "parked",
+      "statusLabel": "Parked",
+      "patient": "Ananya Rao",
+      "session": "Session 1"
+    },
+    {
+      "token": 7,
+      "time": "10:30 AM",
+      "status": "ready",
+      "statusLabel": "Ready",
+      "patient": "Vikram Kumar",
+      "session": "Session 1"
+    },
+    {
+      "token": 8,
+      "time": "10:45 AM",
+      "status": "ready",
+      "statusLabel": "Ready",
+      "patient": "Lakshmi Menon",
+      "session": "Session 1"
+    },
+    {
+      "token": 9,
+      "time": "11:00 AM",
+      "status": "ready",
+      "statusLabel": "Ready",
+      "patient": "Suresh Babu",
+      "session": "Session 1"
+    },
+    {
+      "token": 10,
+      "time": "11:15 AM",
+      "status": "ready",
+      "statusLabel": "Ready",
+      "patient": "Divya Krishnan",
+      "session": "Session 1"
+    },
+    {
+      "token": 11,
+      "time": "11:30 AM",
+      "status": "reported",
+      "statusLabel": "Reported",
+      "patient": "Aditya Verma",
+      "session": "Session 1"
+    },
+    {
+      "token": 12,
+      "time": "11:45 AM",
+      "status": "buffer",
+      "statusLabel": "Buffer",
+      "patient": "",
+      "session": "Session 1"
+    },
+    {
+      "token": 13,
+      "time": "12:00 PM",
+      "status": "reported",
+      "statusLabel": "Reported",
+      "patient": "Rohit Nair",
+      "session": "Session 1"
+    },
+    {
+      "token": 14,
+      "time": "12:15 PM",
+      "status": "booked",
+      "statusLabel": "Booked",
+      "patient": "Kavya Reddy",
+      "session": "Session 1"
+    },
+    {
+      "token": 15,
+      "time": "12:30 PM",
+      "status": "booked",
+      "statusLabel": "Booked",
+      "patient": "Manoj Kumar",
+      "session": "Session 1"
+    },
+    {
+      "token": 16,
+      "time": "12:45 PM",
+      "status": "booked",
+      "statusLabel": "Booked",
+      "patient": "Sneha Iyer",
+      "session": "Session 1"
+    },
+    {
+      "token": 17,
+      "time": "01:00 PM",
+      "status": "block",
+      "statusLabel": "Block",
+      "patient": "",
+      "session": ""
+    },
+    {
+      "token": 18,
+      "time": "01:15 PM",
+      "status": "block",
+      "statusLabel": "Block",
+      "patient": "",
+      "session": ""
+    },
+    {
+      "token": 19,
+      "time": "01:30 PM",
+      "status": "block",
+      "statusLabel": "Block",
+      "patient": "",
+      "session": ""
+    },
+    {
+      "token": 20,
+      "time": "01:45 PM",
+      "status": "block",
+      "statusLabel": "Block",
+      "patient": "",
+      "session": ""
+    },
+    {
+      "token": 21,
+      "time": "02:00 PM",
+      "status": "booked",
+      "statusLabel": "Booked",
+      "patient": "Rakesh Krishnan",
+      "session": "Session 2"
+    },
+    {
+      "token": 22,
+      "time": "02:15 PM",
+      "status": "booked",
+      "statusLabel": "Booked",
+      "patient": "Neha Verma",
+      "session": "Session 2"
+    },
+    {
+      "token": 23,
+      "time": "02:30 PM",
+      "status": "booked",
+      "statusLabel": "Booked",
+      "patient": "Sanjay Patel",
+      "session": "Session 2"
+    },
+    {
+      "token": 24,
+      "time": "02:45 PM",
+      "status": "buffer",
+      "statusLabel": "Buffer",
+      "patient": "",
+      "session": "Session 2"
+    },
+    {
+      "token": 25,
+      "time": "03:00 PM",
+      "status": "free",
+      "statusLabel": "Free",
+      "patient": "",
+      "session": "Session 2"
+    },
+    {
+      "token": 26,
+      "time": "03:15 PM",
+      "status": "free",
+      "statusLabel": "Free",
+      "patient": "",
+      "session": "Session 2"
+    },
+    {
+      "token": 27,
+      "time": "03:30 PM",
+      "status": "free",
+      "statusLabel": "Free",
+      "patient": "",
+      "session": "Session 2"
+    },
+    {
+      "token": 28,
+      "time": "03:45 PM",
+      "status": "buffer",
+      "statusLabel": "Buffer",
+      "patient": "",
+      "session": "Session 2"
+    },
+    {
+      "token": 29,
+      "time": "04:00 PM",
+      "status": "free",
+      "statusLabel": "Free",
+      "patient": "",
+      "session": "Session 2"
+    },
+    {
+      "token": 30,
+      "time": "04:15 PM",
+      "status": "free",
+      "statusLabel": "Free",
+      "patient": "",
+      "session": "Session 2"
+    }
+  ]
+}
