@@ -1,6 +1,12 @@
 from fastapi import Header, HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.pool import NullPool
 
-from app.services.book_service import company_connection, resolve_active_code
+from app.core.config import TEMPLATE_DB
+from app.services.book_service import company_connection, connect_existing, resolve_active_code
+
+
+template_engine = create_engine("sqlite://", creator=lambda: connect_existing(TEMPLATE_DB), poolclass=NullPool)
 
 
 def active_db(x_book_code: str | None = Header(default=None)):

@@ -7,6 +7,8 @@ from fastapi import FastAPI, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from app.routers import personnel_router
+from app.services.personnel_service import ensure_personnel_schema
 from app.core.config import FRONTEND_ORIGIN
 from app.services.book_archive import (
     backup_all_books, backup_book, clear_inspected_archives, inspect_uploaded_backup, list_backups,
@@ -20,6 +22,7 @@ from app.services.book_service import (
 @asynccontextmanager
 async def lifespan(app):
     ensure_profile_schema()
+    ensure_personnel_schema()
     try:
         yield
     finally:
@@ -28,6 +31,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="E-Medix Backend", lifespan=lifespan)
+app.include_router(personnel_router)
 frontend_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
 if FRONTEND_ORIGIN:
     frontend_origins.append(FRONTEND_ORIGIN)

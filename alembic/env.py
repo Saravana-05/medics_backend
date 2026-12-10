@@ -5,7 +5,7 @@ from sqlalchemy import engine_from_config, pool
 
 from app.config import settings
 from app.database import Base
-from app import models  # noqa: F401 — registers all model classes on Base.metadata
+from app.models import Drug, LabTestGroup, LabTestGroupItem, Service  # noqa: F401 — registers the legacy catalog models
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.database_url)
