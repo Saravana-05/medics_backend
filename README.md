@@ -48,6 +48,22 @@ Each resource supports:
 `POST`/`PUT` bodies for Drugs/Services: `{ "name": "..." }`.
 `POST`/`PUT` body for Lab Test Groups: `{ "title": "...", "doctor": "...", "tests": ["Test A", "Test B"] }` — `tests` is the full ordered list; PUT replaces it wholesale.
 
+## Business Credentials
+
+`GET /api/v1/business-credentials/{section}` loads a section and its revision.
+Use that revision with `PUT` to save changes. Stale revisions return HTTP 409.
+
+| Section | SQLite tables |
+| --- | --- |
+| `legal` | `Firm_Profile`, `Legal_Persons` |
+| `print-entities` | `Print_Entity` |
+| `print-formats` | `Print_Format` |
+| `registrations` | `Reg_And_License`, `Renewals` |
+
+Set `EMEDIX_BUSINESS_CREDENTIALS_DB` to the full SQLite path to override the
+configured `TriSki.db` template. Constitution and renewal drafts are stored
+in the same database and scoped to the browser that created them.
+
 ## CORS
 
 `CORS_ORIGINS` in `.env` is a comma-separated allow-list. Defaults to the
