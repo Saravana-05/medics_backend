@@ -12,8 +12,8 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from app.core.config import BASE_DIR, DATA_DIR, PROFILE_DB
 from app.services.book_service import (
-    BOOK_CODE, _active_lock, _normalize_company_code, _verify_company_code, company_path,
-    connect_existing, ensure_profile_schema, get_book, wait_for_book_connections,
+    BOOK_CODE, _active_lock, company_path, connect_existing, ensure_profile_schema,
+    generate_book_code, get_book, snapshot_database, sync_profile_mirror, wait_for_book_connections,
 )
 
 
@@ -91,15 +91,9 @@ def _company_metadata(path, book_code, *, verify_integrity=True):
     return dict(rows[0])
 
 
-def _snapshot_database(source, destination):
-    with closing(connect_existing(source, "ro")) as connection:
-        with closing(sqlite3.connect(destination)) as copy:
-            connection.backup(copy)
-
-
 def _write_book(archive, source, code, staging, prefix=""):
     snapshot = staging / f"{code}.db"
-    _snapshot_database(source, snapshot)
+    snapshot_database(source, snapshot)
     metadata = _company_metadata(snapshot, code)
     archive.write(snapshot, prefix + snapshot.name)
     folder = source.parent.resolve()
@@ -164,7 +158,7 @@ def backup_all_books(target_drive=None):
         with closing(connect_existing(PROFILE_DB)) as registry, registry:
             registry.execute("BEGIN IMMEDIATE")
             profile_snapshot = stage / "Profile.db"
-            _snapshot_database(PROFILE_DB, profile_snapshot)
+            snapshot_database(PROFILE_DB, profile_snapshot)
             with ZipFile(draft, "w", ZIP_DEFLATED) as archive:
                 archive.write(profile_snapshot, "Profile.db")
                 for folder in sorted(DATA_DIR.glob("*")):
@@ -255,7 +249,7 @@ def _expire_inspected_archives():
 
 def clear_inspected_archives():
     with _inspected_lock:
-        for _, folder, _, _ in _inspected.values():
+        for _, folder, _, _, _ in _inspected.values():
             folder.cleanup()
         _inspected.clear()
 
@@ -263,6 +257,7 @@ def clear_inspected_archives():
 def inspect_uploaded_backup(file, filename):
     if not filename or PureWindowsPath(filename).suffix.lower() != ".zip":
         raise ValueError("Choose a ZIP backup file")
+    source_name = PureWindowsPath(filename).name
     folder = TemporaryDirectory(prefix="emedix-restore-")
     try:
         path = Path(folder.name) / "backup.zip"
@@ -286,27 +281,54 @@ def inspect_uploaded_backup(file, filename):
         token = uuid4().hex
         with _inspected_lock:
             _expire_inspected_archives()
-            _inspected[token] = (monotonic() + _inspection_lifetime, folder, mode, {book["book_code"] for book in books})
+            _inspected[token] = (monotonic() + _inspection_lifetime, folder, mode, {book["book_code"] for book in books}, source_name)
     except BaseException:
         folder.cleanup()
         raise
     return {
-        "mode": mode, "books": books, "temp_token": token, "filename": PureWindowsPath(filename).name,
+        "mode": mode, "books": books, "temp_token": token, "filename": source_name,
     }
 
 
-def restore_inspected_backup(token, mode, book_code):
+class OverwriteRequired(Exception):
+    def __init__(self, book_code, company_name):
+        self.detail = {
+            "conflict_type": "overwrite_required",
+            "book_code": book_code,
+            "company_name": company_name,
+        }
+
+
+def restore_inspected_backup(token, mode, book_code, confirm_overwrite=False):
     with _inspected_lock:
         _expire_inspected_archives()
         upload = _inspected.get(token)
         if upload is None:
             raise FileNotFoundError("This browsed ZIP is no longer available. Browse for it again.")
-        _, folder, inspected_mode, codes = upload
+        _, folder, inspected_mode, codes, source_name = upload
         if mode != inspected_mode or book_code not in codes:
             raise ValueError("Select a book from the browsed ZIP")
+        result = _restore_selected_book(
+            Path(folder.name) / "backup.zip", mode, book_code, confirm_overwrite, source_name=source_name
+        )
         del _inspected[token]
-    with folder:
-        return _restore_selected_book(Path(folder.name) / "backup.zip", mode, book_code)
+        folder.cleanup()
+        return result
+
+
+def _write_restore_note(folder, backup, restored_at):
+    note = folder / "ReadMe.txt"
+    if note.is_symlink() or (note.exists() and note.resolve() != folder.resolve() / note.name):
+        raise ValueError("Invalid restore README location")
+    with note.open("a", encoding="utf-8") as file:
+        file.write(f"\nRestored Date & Time: {restored_at}\nSource backup ZIP: {backup}\n")
+
+
+def _log_backup_restore(backup, restored_at):
+    note = backup.parent / "ReadMe.txt"
+    if note.is_file() and not note.is_symlink() and note.resolve() == backup.parent.resolve() / note.name:
+        with note.open("a", encoding="utf-8") as file:
+            file.write(f"\nLast Restored: {restored_at}\n")
 
 
 def _is_corrupt_database(error):
@@ -344,7 +366,10 @@ def restore_book(book_code, target_drive=None):
                 if metadata[key] != book[key]:
                     raise ValueError("Backup belongs to a different company or financial year")
             _prepare_database_replacement(destination)
+            restored_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             restored.replace(destination)
+            _write_restore_note(destination.parent, backup, restored_at)
+            _log_backup_restore(backup, restored_at)
     return metadata
 
 
@@ -376,7 +401,7 @@ def _extract_selected_book(archive, code, mode, stage):
     return restored
 
 
-def restore_create_book(backup_zip_path, mode, book_code):
+def restore_create_book(backup_zip_path, mode, book_code, confirm_overwrite=False):
     supplied = Path(backup_zip_path)
     if not BOOK_CODE.fullmatch(book_code) or not supplied.is_absolute():
         raise ValueError("Select a book from the backup list")
@@ -386,13 +411,46 @@ def restore_create_book(backup_zip_path, mode, book_code):
     )
     if not approved:
         raise ValueError("Select a book from the backup list")
-    return _restore_selected_book(supplied, mode, book_code)
+    return _restore_selected_book(supplied, mode, book_code, confirm_overwrite)
 
 
-def _restore_selected_book(supplied, mode, book_code):
+def _restore_target(registry, book_code, metadata, confirm_overwrite):
+    existing = registry.execute(
+        "SELECT company_name, database_path FROM books WHERE book_code = ?", (book_code,)
+    ).fetchone()
+    folder = DATA_DIR / book_code
+    destination = folder / f"{book_code}.db"
+    if folder.resolve() != DATA_DIR.resolve() / book_code or destination.resolve() != folder.resolve() / destination.name:
+        raise ValueError("Book database is outside the data directory")
+
+    owners = []
+    if existing:
+        owners.append(existing["company_name"])
+    if destination.is_file():
+        try:
+            owners.append(_company_metadata(destination, book_code, verify_integrity=False)["company_name"])
+        except (sqlite3.DatabaseError, ValueError) as error:
+            if not existing or not isinstance(error, sqlite3.DatabaseError) or not _is_corrupt_database(error):
+                raise ValueError("Could not identify the book already on disk") from error
+
+    if owners:
+        if any(owner.strip().casefold() != metadata["company_name"].strip().casefold() for owner in owners):
+            return generate_book_code(metadata["financial_year"], connection=registry)
+        if not confirm_overwrite:
+            raise OverwriteRequired(book_code, metadata["company_name"])
+        if existing:
+            registered = Path(existing["database_path"] or "")
+            if registered.is_file() and registered.resolve() != destination.resolve():
+                raise ValueError("The existing book is stored outside its Data folder")
+    elif folder.exists():
+        # An orphaned folder with no company record cannot be safely overwritten.
+        return generate_book_code(metadata["financial_year"], connection=registry)
+    return book_code
+
+
+def _restore_selected_book(supplied, mode, book_code, confirm_overwrite=False, *, source_name=None):
     ensure_profile_schema()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    folder = DATA_DIR / book_code
     with _active_lock, TemporaryDirectory(dir=DATA_DIR) as temp:
         stage = Path(temp) / "book"
         previous = Path(temp) / "previous"
@@ -405,35 +463,24 @@ def _restore_selected_book(supplied, mode, book_code):
         try:
             with closing(connect_existing(PROFILE_DB)) as registry, registry:
                 registry.execute("BEGIN IMMEDIATE")
-                existing = registry.execute(
-                    "SELECT company_name, database_path FROM books WHERE book_code = ?", (book_code,)
-                ).fetchone()
-                destination = folder / restored.name
-                if folder.resolve() != DATA_DIR.resolve() / book_code or destination.resolve() != folder.resolve() / restored.name:
-                    raise ValueError("Book database is outside the data directory")
-                if existing:
-                    if existing["company_name"].casefold() != metadata["company_name"].casefold():
-                        raise FileExistsError("This book code belongs to a different company")
-                    registered = Path(existing["database_path"] or "")
-                    if registered.is_file() and registered.resolve() != destination.resolve():
-                        raise ValueError("The existing book is stored outside its Data folder")
-                try:
-                    company_code = _normalize_company_code(metadata["short_code"])
-                except ValueError:
-                    company_code = book_code.rsplit("-", 1)[-1]
-                _verify_company_code(registry, metadata["company_name"], company_code)
+                target_code = _restore_target(registry, book_code, metadata, confirm_overwrite)
+                folder = DATA_DIR / target_code
+                destination = folder / f"{target_code}.db"
+                if target_code != book_code:
+                    metadata["book_code"] = target_code
+                    metadata["short_code"] = target_code.rsplit("-", 1)[-1]
+                    with closing(connect_existing(restored)) as company, company:
+                        company.execute(
+                            "UPDATE company_info SET book_code = ?, short_code = ? WHERE book_code = ?",
+                            (target_code, metadata["short_code"], book_code),
+                        )
+                    restored.rename(stage / destination.name)
+                restored_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                _write_restore_note(stage, source_name or supplied, restored_at)
                 if folder.exists():
                     if not folder.is_dir():
                         raise ValueError("Book folder is not a directory")
                     if destination.is_file():
-                        try:
-                            current = _company_metadata(destination, book_code, verify_integrity=False)
-                        except sqlite3.DatabaseError as error:
-                            if not _is_corrupt_database(error):
-                                raise
-                        else:
-                            if current["company_name"].casefold() != metadata["company_name"].casefold():
-                                raise FileExistsError("This book folder belongs to a different company")
                         _prepare_database_replacement(destination, allow_corrupt=True)
                     folder.rename(previous)
                 stage.rename(folder)
@@ -452,4 +499,6 @@ def _restore_selected_book(supplied, mode, book_code):
             if previous.exists():
                 previous.rename(folder)
             raise
+        sync_profile_mirror()
+        _log_backup_restore(supplied, restored_at)
     return metadata

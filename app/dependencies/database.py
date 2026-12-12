@@ -1,12 +1,16 @@
 from fastapi import Header, HTTPException
 from sqlalchemy import create_engine
+from sqlalchemy.dialects import registry
 from sqlalchemy.pool import NullPool
 
 from app.core.config import TEMPLATE_DB
 from app.services.book_service import company_connection, connect_existing, resolve_active_code
 
 
-template_engine = create_engine("sqlite://", creator=lambda: connect_existing(TEMPLATE_DB), poolclass=NullPool)
+registry.register("sqlite.local_libsql", "app.core.local_libsql", "LocalLibSQLDialect")
+template_engine = create_engine(
+    "sqlite+local_libsql://", creator=lambda: connect_existing(TEMPLATE_DB), poolclass=NullPool
+)
 
 
 def active_db(x_book_code: str | None = Header(default=None)):

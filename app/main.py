@@ -11,7 +11,7 @@ from app.routers import personnel_router
 from app.services.personnel_service import ensure_personnel_schema
 from app.core.config import FRONTEND_ORIGIN
 from app.services.book_archive import (
-    backup_all_books, backup_book, clear_inspected_archives, inspect_uploaded_backup, list_backups,
+    OverwriteRequired, backup_all_books, backup_book, clear_inspected_archives, inspect_uploaded_backup, list_backups,
     restore_book, restore_create_book, restore_inspected_backup, source_drive,
 )
 from app.services.book_service import (
@@ -47,7 +47,8 @@ app.add_middleware(
 class CreateBookRequest(BaseModel):
     financial_year: str
     company_name: str
-    short_code: str
+    short_code: str | None = None
+    start_date: str | None = None
 
 
 class OpenBookRequest(BaseModel):
@@ -62,7 +63,7 @@ def home():
 @app.post("/api/v1/books/create")
 def create_new_book(request: CreateBookRequest):
     try:
-        return create_book(request.financial_year, request.company_name, request.short_code)
+        return create_book(request.financial_year, request.company_name, request.short_code, request.start_date)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except FileExistsError as error:
@@ -127,6 +128,7 @@ class RestoreCreateRequest(OpenBookRequest):
     mode: Literal["all", "local"]
     backup_zip_path: str | None = None
     temp_token: str | None = None
+    confirm_overwrite: bool = False
 
 
 def require_active_book(book_code, header):
@@ -137,6 +139,8 @@ def require_active_book(book_code, header):
 def archive_response(action, *args):
     try:
         return action(*args)
+    except OverwriteRequired as error:
+        raise HTTPException(status_code=409, detail=error.detail) from error
     except (LookupError, FileNotFoundError) as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except (ValueError, BadZipFile, KeyError) as error:
@@ -187,5 +191,5 @@ def restore_new_book(request: RestoreCreateRequest):
     if bool(request.temp_token) == bool(request.backup_zip_path):
         raise HTTPException(status_code=400, detail="Select exactly one backup source")
     if request.temp_token:
-        return archive_response(restore_inspected_backup, request.temp_token, request.mode, request.book_code)
-    return archive_response(restore_create_book, request.backup_zip_path, request.mode, request.book_code)
+        return archive_response(restore_inspected_backup, request.temp_token, request.mode, request.book_code, request.confirm_overwrite)
+    return archive_response(restore_create_book, request.backup_zip_path, request.mode, request.book_code, request.confirm_overwrite)
