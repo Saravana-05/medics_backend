@@ -7,3 +7,4 @@ pydantic==2.10.4
 pydantic-settings==2.7.1
 python-dotenv==1.0.1
 python-multipart==0.0.34
+libsql==0.1.11

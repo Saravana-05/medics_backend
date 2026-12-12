@@ -1,12 +1,15 @@
 from contextlib import closing, contextmanager
+from datetime import date
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import re
 import shutil
 import sqlite3
 from threading import Condition, RLock
 from uuid import uuid4
 
-from app.core.config import DATA_DIR, PROFILE_DB, TEMPLATE_DB
+from app.core.config import DATA_DIR, PROFILE_DB, PROFILE_MIRROR_DB, TEMPLATE_DB
+from app.core.local_libsql import connect as connect_libsql
 
 
 BOOK_FIELDS = "id, company_name, financial_year, short_code, book_code, database_path"
@@ -18,24 +21,58 @@ _book_connections = {}
 _active_code = None
 
 
+def _copy_profile_file(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=target.parent) as temp:
+        staged = Path(temp) / target.name
+        shutil.copy2(source, staged)
+        staged.replace(target)
+
+
+def ensure_profile_db():
+    if PROFILE_DB.is_file():
+        return
+    with _active_lock:
+        if not PROFILE_DB.is_file():
+            if not PROFILE_MIRROR_DB.is_file():
+                raise FileNotFoundError("Profile.db and its DataPro.db mirror are missing")
+            _copy_profile_file(PROFILE_MIRROR_DB, PROFILE_DB)
+
+
+def sync_profile_mirror():
+    with _active_lock, TemporaryDirectory() as temp:
+        snapshot = Path(temp) / PROFILE_DB.name
+        # Snapshot committed rows, including any SQLite WAL, then close before copying.
+        snapshot_database(PROFILE_DB, snapshot)
+        _copy_profile_file(snapshot, PROFILE_MIRROR_DB)
+
+
 def connect_existing(path, mode="rw", *, check_same_thread=True):
-    uri = Path(path).absolute().as_uri()
-    if uri.startswith("file://") and not uri.startswith("file:///"):
-        uri = "file:////" + uri[len("file://"):]
-    connection = sqlite3.connect(f"{uri}?mode={mode}", uri=True, check_same_thread=check_same_thread)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    if Path(path) == PROFILE_DB:
+        ensure_profile_db()
+    return connect_libsql(path, mode, check_same_thread=check_same_thread)
+
+
+def snapshot_database(source, destination):
+    # VACUUM INTO snapshots committed data into a separate SQLite-compatible file.
+    # libSQL requires query_only to be off to write that destination.
+    with closing(connect_existing(source)) as connection:
+        connection.execute("VACUUM INTO ?", (str(Path(destination).absolute()),))
 
 
 def ensure_profile_schema():
-    with closing(connect_existing(PROFILE_DB)) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
-        columns = {row["name"] for row in connection.execute("PRAGMA table_info(books)")}
-        if "is_deleted" not in columns:
-            connection.execute("ALTER TABLE books ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
-            if "hidden" in columns:
-                connection.execute("UPDATE books SET is_deleted = 1 WHERE hidden = 1")
+    with _active_lock:
+        ensure_profile_db()
+        with closing(connect_existing(PROFILE_DB)) as connection, connection:
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(books)")}
+            changed = "is_deleted" not in columns
+            if changed:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("ALTER TABLE books ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
+                if "hidden" in columns:
+                    connection.execute("UPDATE books SET is_deleted = 1 WHERE hidden = 1")
+        if changed or not PROFILE_MIRROR_DB.is_file():
+            sync_profile_mirror()
 
 
 def _normalize_company_code(short_code):
@@ -44,12 +81,36 @@ def _normalize_company_code(short_code):
     return short_code.lstrip("0").zfill(3)
 
 
-def generate_book_code(financial_year, short_code):
-    financial_year = financial_year.strip()
+def _year_prefix(financial_year):
     if not re.fullmatch(r"[0-9]{4}-[0-9]{4}", financial_year):
         raise ValueError("Financial year must be in YYYY-YYYY format")
     start_year, end_year = financial_year.split("-")
-    return f"{start_year[-2:]}-{end_year[-2:]}-{_normalize_company_code(short_code.strip())}"
+    if not int(start_year) or int(end_year) != int(start_year) + 1:
+        raise ValueError("Enter consecutive years for the financial year")
+    return f"{start_year[-2:]}-{end_year[-2:]}"
+
+
+def generate_book_code(financial_year, short_code=None, *, connection=None):
+    financial_year = financial_year.strip()
+    prefix = _year_prefix(financial_year)
+    if short_code is not None:
+        return f"{prefix}-{_normalize_company_code(short_code.strip())}"
+    if connection is None:
+        with closing(connect_existing(PROFILE_DB, "ro")) as registry:
+            return generate_book_code(financial_year, connection=registry)
+    registered = set()
+    highest = 0
+    for code, year in connection.execute("SELECT book_code, financial_year FROM books"):
+        registered.add(code)
+        if year == financial_year and BOOK_CODE.fullmatch(code):
+            highest = max(highest, int(code.rsplit("-", 1)[1]))
+    number = highest + 1
+    while True:
+        code = f"{prefix}-{number:03d}"
+        folder = DATA_DIR / code
+        if code not in registered and not (folder.exists() or folder.is_symlink()):
+            return code
+        number += 1
 
 
 def _verify_company_code(connection, company_name, company_code):
@@ -67,48 +128,64 @@ def _verify_company_code(connection, company_name, company_code):
             raise FileExistsError(f"{book['company_name']} uses company code {registered_code}")
 
 
-def create_book(financial_year, company_name, short_code):
+def create_book(financial_year, company_name, short_code=None, start_date=None):
     financial_year = financial_year.strip()
     company_name = company_name.strip()
-    short_code = short_code.strip()
-    if not company_name or not short_code:
-        raise ValueError("Company name and company code are required")
-    code = generate_book_code(financial_year, short_code)
-    short_code = code.rsplit("-", 1)[-1]
+    prefix = _year_prefix(financial_year)
+    if not company_name:
+        raise ValueError("Company name is required")
+    if start_date is None:
+        start_date = f"{financial_year[:4]}-04-01"
+    try:
+        if date.fromisoformat(start_date).isoformat() != start_date:
+            raise ValueError
+    except ValueError as error:
+        raise ValueError("Start date must be in YYYY-MM-DD format") from error
     if not TEMPLATE_DB.is_file():
         raise FileNotFoundError("Template database not found")
 
     ensure_profile_schema()
     book_folder = None
-    try:
-        with closing(connect_existing(PROFILE_DB)) as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
-            _verify_company_code(connection, company_name, short_code)
-            if connection.execute("SELECT 1 FROM books WHERE book_code = ?", (code,)).fetchone():
-                raise FileExistsError(f"Book {code} already exists")
-            folder = DATA_DIR / code
-            folder.mkdir(parents=True, exist_ok=False)
-            book_folder = folder
-            database_path = folder / f"{code}.db"
-            shutil.copy2(TEMPLATE_DB, database_path)
-            values = (company_name, financial_year, short_code, code)
-            with closing(connect_existing(database_path)) as company, company:
-                company.execute(
-                    "INSERT INTO company_info (company_name, financial_year, short_code, book_code) "
-                    "VALUES (?, ?, ?, ?)", values
+    with _active_lock:
+        try:
+            with closing(connect_existing(PROFILE_DB)) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if short_code and short_code.strip():
+                    short_code = _normalize_company_code(short_code.strip())
+                    _verify_company_code(connection, company_name, short_code)
+                    code = f"{prefix}-{short_code}"
+                else:
+                    code = generate_book_code(financial_year, connection=connection)
+                    short_code = code.rsplit("-", 1)[-1]
+                if connection.execute("SELECT 1 FROM books WHERE book_code = ?", (code,)).fetchone():
+                    raise FileExistsError(f"Book {code} already exists")
+                folder = DATA_DIR / code
+                folder.mkdir(parents=True, exist_ok=False)
+                book_folder = folder
+                database_path = folder / f"{code}.db"
+                shutil.copy2(TEMPLATE_DB, database_path)
+                values = (company_name, financial_year, short_code, code)
+                with closing(connect_existing(database_path)) as company, company:
+                    columns = {row["name"] for row in company.execute("PRAGMA table_info(company_info)")}
+                    if "start_date" not in columns:
+                        company.execute("ALTER TABLE company_info ADD COLUMN start_date TEXT")
+                    company.execute(
+                        "INSERT INTO company_info (company_name, financial_year, short_code, book_code, start_date) "
+                        "VALUES (?, ?, ?, ?, ?)", (*values, start_date)
+                    )
+                cursor = connection.execute(
+                    "INSERT INTO books (company_name, financial_year, short_code, book_code, database_path, is_deleted) "
+                    "VALUES (?, ?, ?, ?, ?, 0)", (*values, str(database_path))
                 )
-            cursor = connection.execute(
-                "INSERT INTO books (company_name, financial_year, short_code, book_code, database_path, is_deleted) "
-                "VALUES (?, ?, ?, ?, ?, 0)", (*values, str(database_path))
-            )
-            book = connection.execute(
-                f"SELECT {BOOK_FIELDS} FROM books WHERE id = ?", (cursor.lastrowid,)
-            ).fetchone()
-        return {"message": "Hospital created successfully", **dict(book)}
-    except Exception:
-        if book_folder is not None:
-            shutil.rmtree(book_folder, ignore_errors=True)
-        raise
+                book = connection.execute(
+                    f"SELECT {BOOK_FIELDS} FROM books WHERE id = ?", (cursor.lastrowid,)
+                ).fetchone()
+        except Exception:
+            if book_folder is not None:
+                shutil.rmtree(book_folder, ignore_errors=True)
+            raise
+        sync_profile_mirror()
+    return {"message": "Hospital created successfully", **dict(book), "start_date": start_date}
 
 
 def list_books(include_deleted=False):
@@ -254,6 +331,7 @@ def delete_book(book_code, hard_delete=False, *, remove_data=False):
             close_book()
         if pending is not None:
             shutil.rmtree(pending)
+        sync_profile_mirror()
 
 
 def safe_delete_record(db_path, table_name, record_id):

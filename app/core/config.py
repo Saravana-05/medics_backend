@@ -31,3 +31,4 @@ DATA_DIR = BASE_DIR / "Data"
 # Database files
 TEMPLATE_DB = PROTOS_DIR / load_setting("EMEDIX_TEMPLATE_DB_NAME", "TriSki.db")
 PROFILE_DB = PROTOS_DIR / load_setting("EMEDIX_PROFILE_DB_NAME", "Profile.db")
+PROFILE_MIRROR_DB = DATA_DIR / "DataPro.db"
