@@ -1,41 +1,55 @@
 import json
 import re
 import sqlite3
-from contextlib import closing
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, ValidationError
 
-from app.config import settings
-from app.core.config import TEMPLATE_DB
+from app.services.book_service import company_connection, resolve_active_code
 from app.routers import slot_settings_store
 
-router = APIRouter(prefix="/api/v1/op-appointments", tags=["OP Appointments"])
+_request_book = ContextVar("appointment_book", default=None)
 
 
-def database_uri(mode):
-    database = (settings.op_appointments_db or TEMPLATE_DB).absolute()
-    uri = database.as_uri()
-    if database.drive.startswith("\\\\"):
-        # SQLite expects UNC server names in the path component.
-        uri = uri.replace("file://", "file:////", 1)
-    return uri + "?mode=" + mode
+async def bind_book(book_code: str | None = Header(default=None, alias="X-Book-Code")):
+    token = _request_book.set(book_code)
+    try:
+        yield
+    finally:
+        _request_book.reset(token)
+
+
+router = APIRouter(
+    prefix="/api/v1/op-appointments", tags=["OP Appointments"], dependencies=[Depends(bind_book)],
+)
+
+
+@contextmanager
+def appointment_database(mode):
+    try:
+        code = resolve_active_code(_request_book.get())
+        with company_connection(code, write=mode == "rw") as (_, db):
+            yield db
+    except LookupError as error:
+        raise HTTPException(409, "Open a book to use OP Appointments.") from error
 
 
 @router.get("/workbook")
 def imported_workbook():
     try:
-        with closing(sqlite3.connect(database_uri("ro"), uri=True)) as db:
+        with appointment_database("ro") as db:
             rows = db.execute(
                 "SELECT id, source_sheet, source_range, source_values FROM apponitment ORDER BY id"
             ).fetchall()
         return {
             "rows": [
                 {"id": row_id, "sheet": sheet, "range": cell_range, "cells": json.loads(values)}
-                for row_id, sheet, cell_range, values in rows
+                for row_id, sheet, cell_range, values in (row.values() for row in rows)
             ]
         }
     except (OSError, sqlite3.Error, ValueError) as error:
@@ -67,7 +81,7 @@ def appointment_slots(doctor: str, appointment_date: date):
             })
     assigned = False
     try:
-        with closing(sqlite3.connect(database_uri("ro"), uri=True)) as db:
+        with appointment_database("ro") as db:
             if dated_tables_exist(db):
                 assignment = db.execute(
                     "SELECT id FROM op_dated_structures WHERE doctor = ? AND appointment_date = ?",
@@ -78,10 +92,10 @@ def appointment_slots(doctor: str, appointment_date: date):
                     slots = [
                         {"token": token, "time": time, "status": status, "statusLabel": status.title(),
                          "patient": "", "session": session}
-                        for token, time, status, session in db.execute(
+                        for token, time, status, session in (row.values() for row in db.execute(
                             "SELECT token, slot_time, status, session FROM op_dated_slots WHERE assignment_id = ? ORDER BY token",
                             (assignment[0],),
-                        )
+                        ))
                     ]
             table_exists = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'op_appointment_bookings'"
@@ -97,7 +111,7 @@ def appointment_slots(doctor: str, appointment_date: date):
         raise HTTPException(503, "Appointment bookings are unavailable.") from error
 
     slots_by_token = {slot["token"]: slot for slot in slots}
-    for booking_id, token, slot_time, patient_name, contact_json in bookings:
+    for booking_id, token, slot_time, patient_name, contact_json in (row.values() for row in bookings):
         slots_by_token[token] = {
             **slots_by_token.get(token, {}), "token": token, "time": slot_time,
             "status": "booked", "statusLabel": "Booked", "patient": patient_name,
@@ -157,7 +171,7 @@ def save_booking(booking: SaveBooking):
     parameters = (booking.doctor, booking.appointment_date.isoformat(), booking.token,
                   booking.slot_time, patient, booking_id)
     try:
-        with closing(sqlite3.connect(database_uri("rw"), uri=True)) as db, db:
+        with appointment_database("rw") as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(_BOOKINGS_SCHEMA)
             db.execute(_ACTIVE_SLOT_INDEX)
@@ -194,7 +208,7 @@ def cancel_booking(booking: CancelBooking):
     if not booking.booking_id:
         return {"status": "draft_discarded"}
     try:
-        with closing(sqlite3.connect(database_uri("rw"), uri=True)) as db, db:
+        with appointment_database("rw") as db:
             db.execute(
                 "UPDATE op_appointment_bookings SET cancelled_at = COALESCE(cancelled_at, CURRENT_TIMESTAMP) "
                 "WHERE id = ?",
@@ -244,7 +258,7 @@ def preliminary_checkup_options():
 def preliminary_checkups(doctor: str, appointment_date: date):
     schedule = appointment_slots(doctor, appointment_date)
     try:
-        with closing(sqlite3.connect(database_uri("ro"), uri=True)) as db:
+        with appointment_database("ro") as db:
             exists = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'op_preliminary_checkups'"
             ).fetchone()
@@ -255,7 +269,7 @@ def preliminary_checkups(doctor: str, appointment_date: date):
             ).fetchall() if exists else []
     except (OSError, sqlite3.Error) as error:
         raise HTTPException(503, "Preliminary checkups are unavailable.") from error
-    by_slot = {(token, patient_key): json.loads(record) for token, patient_key, record in records}
+    by_slot = {(token, patient_key): json.loads(record) for token, patient_key, record in (row.values() for row in records)}
     schedule["slots"] = [
         {**slot, "checkup": by_slot.get((slot["token"], checkup_patient_key(slot)))}
         for slot in schedule["slots"]
@@ -272,7 +286,7 @@ def write_checkup(request: CheckupRequest, *, update: bool):
     record = request.model_dump(exclude={"doctor", "appointment_date", "token", "patient"})
     value = json.dumps(record)
     try:
-        with closing(sqlite3.connect(database_uri("rw"), uri=True)) as db, db:
+        with appointment_database("rw") as db:
             db.execute(_CHECKUPS_SCHEMA)
             if update:
                 result = db.execute(
@@ -317,7 +331,7 @@ def preliminary_checkup_history(doctor: str, appointment_date: date, token: int)
     selected_key = (doctor, appointment_date.isoformat(), token, checkup_patient_key(slot))
 
     try:
-        with closing(sqlite3.connect(database_uri("ro"), uri=True)) as db:
+        with appointment_database("ro") as db:
             tables = {row[0] for row in db.execute(
                 "SELECT name FROM sqlite_master WHERE name IN ('op_preliminary_checkups', 'op_appointment_bookings')"
             )}
@@ -338,7 +352,7 @@ def preliminary_checkup_history(doctor: str, appointment_date: date, token: int)
 
     patient_keys = {f"patient:{patient}", *booking_keys}
     entries = []
-    for seen_by, day, slot_token, patient_key, record_json in records:
+    for seen_by, day, slot_token, patient_key, record_json in (row.values() for row in records):
         if patient_key not in patient_keys:
             continue
         record = json.loads(record_json)
@@ -388,7 +402,7 @@ class SlotOperationsRequest(BaseModel):
 @router.get("/slot-structures")
 def slot_structures():
     try:
-        with closing(sqlite3.connect(database_uri("ro"), uri=True)) as db, db:
+        with appointment_database("ro") as db:
             return slot_settings_store.read_settings(db)
     except (OSError, sqlite3.Error) as error:
         raise HTTPException(503, "Slot settings are unavailable.") from error
@@ -396,7 +410,7 @@ def slot_structures():
 
 def save_slot_setting(write, *args, **kwargs):
     try:
-        with closing(sqlite3.connect(database_uri("rw"), uri=True)) as db:
+        with appointment_database("rw") as db:
             with slot_settings_store.settings_transaction(db):
                 write(db, *args, **kwargs)
     except sqlite3.IntegrityError as error:
@@ -629,7 +643,7 @@ def resolve_date_structure(db, request):
 @router.get("/dated-structures/options")
 def get_dated_options():
     try:
-        with closing(sqlite3.connect(database_uri("ro"), uri=True)) as db:
+        with appointment_database("ro") as db:
             exists = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='op_dated_options'"
             ).fetchone()
@@ -642,7 +656,7 @@ def get_dated_options():
 @router.put("/dated-structures/options")
 def save_dated_options(request: DateOptionsRequest):
     try:
-        with closing(sqlite3.connect(database_uri("rw"), uri=True)) as db, db:
+        with appointment_database("rw") as db:
             initialize_dated_structures(db)
             db.execute(
                 "INSERT INTO op_dated_options (id, auto_create) VALUES (1, ?) "
@@ -657,7 +671,7 @@ def save_dated_options(request: DateOptionsRequest):
 @router.post("/dated-structures/preview")
 def preview_dated_structures(request: DatePreviewRequest):
     try:
-        with closing(sqlite3.connect(database_uri("ro"), uri=True)) as db:
+        with appointment_database("ro") as db:
             structure_id, working_days, slots = resolve_date_structure(db, request)
             dates = []
             for offset in range(request.days * 7):
@@ -676,7 +690,7 @@ def preview_dated_structures(request: DatePreviewRequest):
     except (OSError, sqlite3.Error) as error:
         raise HTTPException(503, "Unable to generate the date preview.") from error
     assigned = {day: {"id": key, "doctor": request.doctor, "date": day, "structureId": saved_id}
-                for key, day, saved_id in rows}
+                for key, day, saved_id in (row.values() for row in rows)}
     return {
         "dates": [{"date": day, "doctor": request.doctor, "structureId": structure_id,
                    "assignment": assigned.get(day)} for day in dates],
@@ -688,7 +702,7 @@ def preview_dated_structures(request: DatePreviewRequest):
 @router.get("/dated-structures")
 def list_dated_structures(from_date: date):
     try:
-        with closing(sqlite3.connect(database_uri("ro"), uri=True)) as db:
+        with appointment_database("ro") as db:
             rows = db.execute(
                 "SELECT id, doctor, appointment_date, structure_id FROM op_dated_structures "
                 "WHERE appointment_date >= ? ORDER BY appointment_date, doctor",
@@ -707,7 +721,7 @@ def create_dated_structures(request: DateStructureRequest):
         raise HTTPException(404, "Doctor schedule is unavailable.")
     created = []
     try:
-        with closing(sqlite3.connect(database_uri("rw"), uri=True)) as db, db:
+        with appointment_database("rw") as db:
             db.execute("PRAGMA foreign_keys = ON")
             db.execute("BEGIN IMMEDIATE")
             initialize_dated_structures(db)

@@ -99,18 +99,41 @@ def generate_book_code(financial_year, short_code=None, *, connection=None):
         with closing(connect_existing(PROFILE_DB, "ro")) as registry:
             return generate_book_code(financial_year, connection=registry)
     registered = set()
+    reserved_codes = set()
     highest = 0
-    for code, year in connection.execute("SELECT book_code, financial_year FROM books"):
+    for book in connection.execute("SELECT book_code, financial_year, short_code FROM books"):
+        code, year = book["book_code"], book["financial_year"]
         registered.add(code)
+        reserved_codes.update(_registered_company_codes(book))
         if year == financial_year and BOOK_CODE.fullmatch(code):
             highest = max(highest, int(code.rsplit("-", 1)[1]))
     number = highest + 1
     while True:
         code = f"{prefix}-{number:03d}"
         folder = DATA_DIR / code
-        if code not in registered and not (folder.exists() or folder.is_symlink()):
+        if f"{number:03d}" not in reserved_codes and code not in registered and not (folder.exists() or folder.is_symlink()):
             return code
         number += 1
+
+
+def _registered_company_codes(book):
+    codes = set()
+    for value in (book["short_code"], book["book_code"].rsplit("-", 1)[-1]):
+        try:
+            codes.add(_normalize_company_code((value or "").strip()))
+        except ValueError:
+            continue
+    return codes
+
+
+def company_code_conflicts(connection, company_name, company_code, book_code):
+    incoming = _registered_company_codes({"short_code": company_code, "book_code": book_code})
+    name = " ".join(company_name.split()).casefold()
+    return any(
+        " ".join(book["company_name"].split()).casefold() != name
+        and incoming.intersection(_registered_company_codes(book))
+        for book in connection.execute("SELECT company_name, short_code, book_code FROM books")
+    )
 
 
 def _verify_company_code(connection, company_name, company_code):
@@ -122,10 +145,24 @@ def _verify_company_code(connection, company_name, company_code):
             registered_code = _normalize_company_code(book["short_code"].strip())
         except ValueError:
             registered_code = book["book_code"].rsplit("-", 1)[-1]
-        if registered_code == company_code and registered_name != name:
+        if company_code in _registered_company_codes(book) and registered_name != name:
             raise FileExistsError(f"Company code {company_code} belongs to {book['company_name']}")
         if registered_name == name and registered_code != company_code:
             raise FileExistsError(f"{book['company_name']} uses company code {registered_code}")
+
+
+def create_book_schema(database_path):
+    with closing(connect_existing(TEMPLATE_DB, "ro")) as template:
+        definitions = template.execute(
+            "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' "
+            "ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'view' THEN 2 ELSE 3 END, rowid"
+        ).fetchall()
+
+    database_path.touch(exist_ok=False)
+    with closing(connect_existing(database_path)) as company, company:
+        company.execute("BEGIN IMMEDIATE")
+        for definition in definitions:
+            company.execute(definition[0])
 
 
 def create_book(financial_year, company_name, short_code=None, start_date=None):
@@ -163,7 +200,7 @@ def create_book(financial_year, company_name, short_code=None, start_date=None):
                 folder.mkdir(parents=True, exist_ok=False)
                 book_folder = folder
                 database_path = folder / f"{code}.db"
-                shutil.copy2(TEMPLATE_DB, database_path)
+                create_book_schema(database_path)
                 values = (company_name, financial_year, short_code, code)
                 with closing(connect_existing(database_path)) as company, company:
                     columns = {row["name"] for row in company.execute("PRAGMA table_info(company_info)")}

@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date
 from hashlib import sha256
 import json
@@ -8,11 +9,13 @@ import re
 from typing import BinaryIO
 from uuid import uuid4
 
-from sqlalchemy import Date, Float, Integer, String, cast, delete, func, insert, or_, select, update
+from sqlalchemy import create_engine, inspect, Date, Float, Integer, String, cast, delete, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import BACKEND_DIR
-from app.dependencies.database import template_engine as engine
+from sqlalchemy.pool import NullPool
+from app.dependencies.database import template_engine
+from app.services.book_service import company_connection, company_path, connect_existing
 from app.models.personnel import DesignationHistory, PersonnelBase, QualificationHistory, StaffProfile
 from app.schemas.personnel import HistoryKind
 
@@ -22,6 +25,26 @@ designations = DesignationHistory.__table__
 qualifications = QualificationHistory.__table__
 spec = json.loads(Path(__file__).with_name("personnel_reference.json").read_text(encoding="utf-8"))
 uploads = BACKEND_DIR / "uploads" / "personnel"
+_personnel_engine = ContextVar("personnel_engine")
+
+
+@contextmanager
+def personnel_book(book_code):
+    if not book_code:
+        raise PersonnelError(400, "Open a book first")
+    with company_connection(book_code, check_same_thread=False) as (book, _):
+        path = company_path(book)
+        engine = create_engine(
+            template_engine.url, creator=lambda: connect_existing(path, check_same_thread=False), poolclass=NullPool
+        )
+        token = _personnel_engine.set(engine)
+        try:
+            ensure_personnel_schema()
+            yield
+        finally:
+            _personnel_engine.reset(token)
+            engine.dispose()
+
 
 HISTORY = {
     "designations": (designations, "desig_history_id", "DH", "appointment_date", "appointment_doc", "Appt"),
@@ -41,7 +64,7 @@ class PersonnelError(ValueError):
 @contextmanager
 def write_transaction():
     try:
-        with engine.begin() as connection:
+        with _personnel_engine.get().begin() as connection:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             yield connection
     except IntegrityError as error:
@@ -149,17 +172,19 @@ def _sync_latest(connection, staff_id, kind):
 def ensure_personnel_schema():
     with write_transaction() as connection:
         PersonnelBase.metadata.create_all(connection)
-        if connection.scalar(select(staff.c.staff_id).limit(1)) is None:
-            for row in spec["staff"]:
-                connection.execute(insert(staff).values(staff_id=row["staff_id"], **_values(staff, row)))
-            for kind in HISTORY:
-                table, key, _, _, _, _ = HISTORY[kind]
-                for row in spec[kind]:
-                    connection.execute(insert(table).values(
-                        **{key: row[key], "staff_id": row["staff_id"]}, **_values(table, row)
-                    ))
-                for row in spec["staff"]:
-                    _sync_latest(connection, row["staff_id"], kind)
+        inspector = inspect(connection)
+        quote = connection.dialect.identifier_preparer.quote
+        for table in (staff, designations, qualifications):
+            existing = {column["name"] for column in inspector.get_columns(table.name)}
+            for column in table.columns:
+                if column.name in existing:
+                    continue
+                if column.primary_key or not column.nullable:
+                    raise PersonnelError(409, f"{table.name} requires a schema migration")
+                sql_type = column.type.compile(dialect=connection.dialect)
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {quote(table.name)} ADD COLUMN {quote(column.name)} {sql_type}"
+                )
 
 
 def _replace_history(connection, staff_id, kind, rows):
@@ -216,8 +241,14 @@ def _save_staff(payload, staff_id=None):
         return {**_profile(connection, staff_id), "history_id_map": mappings}
 
 
-def staff_lookups():
-    return spec["lookups"]
+def staff_lookups(book_code):
+    from app.routers.clinical_workspace import dynamic_categories, fixed_lookups, lookup_items, workspace_db
+
+    options = {**fixed_lookups(), **{key: [] for key in dynamic_categories()}}
+    with workspace_db(book_code) as db:
+        for row in lookup_items(db):
+            options[row["category"]].append(row["value"])
+    return options
 
 
 def list_staff(discipline: str | None = None, search: str | None = None, include_hidden: bool = False,
@@ -232,12 +263,12 @@ def list_staff(discipline: str | None = None, search: str | None = None, include
         query = query.where(or_(*(column.contains(search.strip(), autoescape=True) for column in (
             staff.c.staff_name, staff.c.staff_id, staff.c.initial, staff.c.designation,
         ))))
-    with engine.connect() as connection:
+    with _personnel_engine.get().connect() as connection:
         counts = {name: 0 for name in spec["lookups"]["Qualified_Discipline"] if name != "<None>"}
         for name, count in connection.execute(
             select(staff.c.qualified_discipline, func.count()).where(visible).group_by(staff.c.qualified_discipline)
         ):
-            if name in counts:
+            if name and name != '<None>':
                 counts[name] = count
         rows = [dict(row) for row in connection.execute(query.order_by(staff.c.staff_name, staff.c.staff_id)).mappings()]
         if include_history:
@@ -246,7 +277,7 @@ def list_staff(discipline: str | None = None, search: str | None = None, include
 
 
 def get_staff(staff_id: str):
-    with engine.connect() as connection:
+    with _personnel_engine.get().connect() as connection:
         return _profile(connection, staff_id)
 
 
@@ -308,7 +339,7 @@ def upload_photo(staff_id: str, file: BinaryIO):
 
 
 def get_photo_path(staff_id: str):
-    with engine.connect() as connection:
+    with _personnel_engine.get().connect() as connection:
         filename = _get_staff(connection, staff_id)["photo"]
     if not filename or not re.fullmatch(r"Photo_[a-f0-9]{32}\.(jpg|png|gif|webp)", filename):
         raise PersonnelError(404, "Photo not found")
@@ -368,19 +399,23 @@ def upload_document(staff_id: str, file: BinaryIO, kind: HistoryKind, history_id
 def get_document_path(staff_id: str, filename: str):
     if not re.fullmatch(rf"(Appt|Qual)_{re.escape(staff_id)}_(0[1-9]|[1-9][0-9])\.pdf", filename):
         raise PersonnelError(404, "Document not found")
-    with engine.connect() as connection:
+    with _personnel_engine.get().connect() as connection:
         _get_staff(connection, staff_id)
+        kind = "designations" if filename.startswith("Appt_") else "qualifications"
+        table, key, _, _, field, _ = HISTORY[kind]
+        if not connection.scalar(select(table.c[key]).where(table.c.staff_id == staff_id, table.c[field] == filename)):
+            raise PersonnelError(404, "Document not found")
     return _upload_path(staff_id, filename)
 
 
 def list_history(staff_id: str, kind: HistoryKind):
-    with engine.connect() as connection:
+    with _personnel_engine.get().connect() as connection:
         _get_staff(connection, staff_id)
         return _history_rows(connection, staff_id, kind)
 
 
 def get_history(staff_id: str, kind: HistoryKind, history_id: str):
-    with engine.connect() as connection:
+    with _personnel_engine.get().connect() as connection:
         key = HISTORY[kind][1]
         row = next((row for row in _history_rows(connection, staff_id, kind) if row[key] == history_id), None)
         if row is None:

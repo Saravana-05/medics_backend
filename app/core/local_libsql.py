@@ -1,14 +1,21 @@
 from pathlib import Path
+from importlib import import_module
 import sqlite3
 
-import libsql
 from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite
 
 
 def _database_call(action, *args, **kwargs):
     try:
         return action(*args, **kwargs)
-    except (libsql.Error, ValueError) as error:
+    except Exception as error:
+        if not isinstance(error, ValueError):
+            try:
+                libsql_error = import_module("libsql").Error
+            except ImportError:
+                raise
+            if not isinstance(error, libsql_error):
+                raise
         message = str(error)
         lower = message.lower()
         if "constraint failed" in lower:
@@ -91,7 +98,11 @@ class LocalConnection:
 
 def connect(path, mode, *, check_same_thread):
     path = Path(path).resolve(strict=True)
-    raw = _database_call(libsql.connect, str(path), _check_same_thread=check_same_thread)
+    raw = _database_call(
+        import_module("libsql").connect,
+        str(path),
+        _check_same_thread=check_same_thread,
+    )
     try:
         _database_call(raw.execute, "PRAGMA foreign_keys = ON")
         if mode == "ro":

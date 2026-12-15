@@ -8,11 +8,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from app.routers import op_appointments, personnel_router
-from app.services.personnel_service import ensure_personnel_schema
+from app.routers.clinical_workspace import router as clinical_workspace_router
 from app.core.config import FRONTEND_ORIGIN
 from app.services.book_archive import (
     OverwriteRequired, backup_all_books, backup_book, clear_inspected_archives, inspect_uploaded_backup, list_backups,
-    restore_book, restore_create_book, restore_inspected_backup, source_drive,
+    restore_all_books, restore_book, restore_create_book, restore_inspected_backup, source_drive,
 )
 from app.services.book_service import (
     close_book, create_book, delete_book, ensure_profile_schema, get_active_book, list_books, open_book, resolve_active_code,
@@ -22,7 +22,6 @@ from app.services.book_service import (
 @asynccontextmanager
 async def lifespan(app):
     ensure_profile_schema()
-    ensure_personnel_schema()
     try:
         yield
     finally:
@@ -32,6 +31,7 @@ async def lifespan(app):
 
 app = FastAPI(title="E-Medix Backend", lifespan=lifespan)
 app.include_router(personnel_router)
+app.include_router(clinical_workspace_router)
 app.include_router(op_appointments.router)
 frontend_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
 if FRONTEND_ORIGIN:
@@ -194,3 +194,15 @@ def restore_new_book(request: RestoreCreateRequest):
     if request.temp_token:
         return archive_response(restore_inspected_backup, request.temp_token, request.mode, request.book_code, request.confirm_overwrite)
     return archive_response(restore_create_book, request.backup_zip_path, request.mode, request.book_code, request.confirm_overwrite)
+
+
+class RestoreAllRequest(BaseModel):
+    backup_zip_path: str | None = None
+    temp_token: str | None = None
+
+
+@app.post("/api/v1/books/restore-all")
+def restore_all(request: RestoreAllRequest):
+    if bool(request.temp_token) == bool(request.backup_zip_path):
+        raise HTTPException(status_code=400, detail="Select exactly one backup source")
+    return archive_response(restore_all_books, request.backup_zip_path, request.temp_token)

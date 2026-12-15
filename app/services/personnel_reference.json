@@ -1,5 +1,6 @@
 {
   "lookups": {
+    "Care_Of_Relationship": ["<None>", "Parent", "Sibling", "Spouse"],
     "Name_Prefix": [
       "<None>",
       "Mr.",

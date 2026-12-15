@@ -13,7 +13,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from app.core.config import BASE_DIR, DATA_DIR, PROFILE_DB
 from app.services.book_service import (
     BOOK_CODE, _active_lock, company_path, connect_existing, ensure_profile_schema,
-    generate_book_code, get_book, snapshot_database, sync_profile_mirror, wait_for_book_connections,
+    company_code_conflicts, generate_book_code, get_book, snapshot_database, sync_profile_mirror, wait_for_book_connections,
 )
 
 
@@ -445,6 +445,10 @@ def _restore_target(registry, book_code, metadata, confirm_overwrite):
     elif folder.exists():
         # An orphaned folder with no company record cannot be safely overwritten.
         return generate_book_code(metadata["financial_year"], connection=registry)
+    if company_code_conflicts(registry, metadata["company_name"], metadata["short_code"], book_code):
+        if owners:
+            raise ValueError("This existing book shares a company code with another hospital. Resolve the existing code conflict before overwriting.")
+        return generate_book_code(metadata["financial_year"], connection=registry)
     return book_code
 
 
@@ -502,3 +506,44 @@ def _restore_selected_book(supplied, mode, book_code, confirm_overwrite=False, *
         sync_profile_mirror()
         _log_backup_restore(supplied, restored_at)
     return metadata
+
+
+def _restore_all_from_zip(path, source_name=None):
+    with ZipFile(path) as archive:
+        _verified_zip(archive)
+        books = _archived_books(archive, "all")
+    codes = list(dict.fromkeys(book["book_code"] for book in books))
+    if not codes:
+        raise ValueError("ZIP contains no restorable books")
+    restored, failed = [], []
+    for code in codes:
+        try:
+            restored.append(_restore_selected_book(path, "all", code, source_name=source_name))
+        except OverwriteRequired:
+            failed.append({"book_code": code, "reason": "Existing book skipped to protect its data."})
+        except (BadZipFile, KeyError, OSError, ValueError, sqlite3.DatabaseError) as error:
+            failed.append({"book_code": code, "reason": str(error)})
+    return {"restored": restored, "failed": failed}
+
+
+def restore_all_books(backup_zip_path, temp_token):
+    if temp_token:
+        with _inspected_lock:
+            _expire_inspected_archives()
+            upload = _inspected.get(temp_token)
+            if upload is None:
+                raise FileNotFoundError("This browsed ZIP is no longer available. Browse for it again.")
+            _, folder, mode, _, source_name = upload
+            if mode != "all":
+                raise ValueError("Select an All Backup ZIP")
+            result = _restore_all_from_zip(Path(folder.name) / "backup.zip", source_name)
+            del _inspected[temp_token]
+            folder.cleanup()
+            return result
+
+    path = Path(backup_zip_path)
+    if not path.is_absolute() or not any(
+        approved == path for _, approved in _backup_files(PureWindowsPath(backup_zip_path).drive, "all")
+    ):
+        raise ValueError("Select an All Backup ZIP from the backup list")
+    return _restore_all_from_zip(path)

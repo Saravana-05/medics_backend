@@ -1,6 +1,5 @@
 import json
 from contextlib import contextmanager
-import sqlite3
 
 _SCHEMA = (
     """CREATE TABLE op_slot_structures (
@@ -41,12 +40,11 @@ def read_settings(db):
             return {"structures": [], "deletedIds": [], "operations": {}}
         rows = db.execute("SELECT key, payload, kind FROM op_slot_settings ORDER BY rowid DESC").fetchall()
         return {
-            "structures": [json.loads(payload) for _, payload, kind in rows if kind == "structure" and payload is not None],
-            "deletedIds": [key for key, payload, kind in rows if kind == "structure" and payload is None],
-            "operations": {key: json.loads(payload) for key, payload, kind in rows if kind == "operation"},
+            "structures": [json.loads(payload) for _, payload, kind in (row.values() for row in rows) if kind == "structure" and payload is not None],
+            "deletedIds": [key for key, payload, kind in (row.values() for row in rows) if kind == "structure" and payload is None],
+            "operations": {key: json.loads(payload) for key, payload, kind in (row.values() for row in rows) if kind == "operation"},
         }
 
-    db.row_factory = sqlite3.Row
     report = {"structures": [], "deletedIds": [], "operations": {}}
     days = {}
     slots = {}
