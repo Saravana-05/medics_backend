@@ -1,0 +1,365 @@
+{
+  "ReportVersion": "2026.4.5",
+  "ReportGuid": "167f56657318afd10600ac7b7d179058",
+  "ReportName": "OutpatientAppointments",
+  "ReportAlias": "Outpatient appointments",
+  "ReportCreated": "/Date(1797415013259+0530)/",
+  "ReportChanged": "/Date(1797415013259+0530)/",
+  "EngineVersion": "EngineV2",
+  "ReportUnit": "Centimeters",
+  "ScriptLanguage": "CSharp",
+  "UsePlatformDependentScript": false,
+  "CalculationMode": "Interpretation",
+  "Dictionary": {
+    "DataSources": {
+      "0": {
+        "Ident": "StiDataTableSource",
+        "Name": "CompanyInfo",
+        "Alias": "CompanyInfo",
+        "Columns": {
+          "0": {
+            "Name": "CompanyName",
+            "NameInSource": "CompanyName",
+            "Alias": "CompanyName",
+            "Type": "System.String"
+          }
+        },
+        "NameInSource": "ReportData.CompanyInfo"
+      },
+      "1": {
+        "Ident": "StiDataTableSource",
+        "Name": "Filters",
+        "Alias": "Filters",
+        "Columns": {
+          "0": {
+            "Name": "DateFrom",
+            "NameInSource": "DateFrom",
+            "Alias": "DateFrom",
+            "Type": "System.String"
+          },
+          "1": {
+            "Name": "DateTo",
+            "NameInSource": "DateTo",
+            "Alias": "DateTo",
+            "Type": "System.String"
+          },
+          "2": {
+            "Name": "Doctor",
+            "NameInSource": "Doctor",
+            "Alias": "Doctor",
+            "Type": "System.String"
+          },
+          "3": {
+            "Name": "Department",
+            "NameInSource": "Department",
+            "Alias": "Department",
+            "Type": "System.String"
+          },
+          "4": {
+            "Name": "Status",
+            "NameInSource": "Status",
+            "Alias": "Status",
+            "Type": "System.String"
+          }
+        },
+        "NameInSource": "ReportData.Filters"
+      },
+      "2": {
+        "Ident": "StiDataTableSource",
+        "Name": "Records",
+        "Alias": "Records",
+        "Columns": {
+          "0": {
+            "Name": "AppointmentDate",
+            "NameInSource": "AppointmentDate",
+            "Alias": "AppointmentDate",
+            "Type": "System.DateTime"
+          },
+          "1": {
+            "Name": "Doctor",
+            "NameInSource": "Doctor",
+            "Alias": "Doctor",
+            "Type": "System.String"
+          },
+          "2": {
+            "Name": "Status",
+            "NameInSource": "Status",
+            "Alias": "Status",
+            "Type": "System.String"
+          },
+          "3": {
+            "Name": "Appointments",
+            "NameInSource": "Appointments",
+            "Alias": "Appointments",
+            "Type": "System.Decimal"
+          }
+        },
+        "NameInSource": "ReportData.Records"
+      }
+    }
+  },
+  "Pages": {
+    "0": {
+      "Ident": "StiPage",
+      "Name": "Page1",
+      "Guid": "d2ee13ea30a7a0175b5174e5f14e0cdc",
+      "Interaction": {
+        "Ident": "StiInteraction"
+      },
+      "Border": ";;2;;;;;solid:Black",
+      "Brush": "solid:",
+      "Components": {
+        "0": {
+          "Ident": "StiDataBand",
+          "Name": "ReportHeading",
+          "CanGrow": true,
+          "ClientRectangle": "0,0,0,2.6",
+          "Interaction": {
+            "Ident": "StiBandInteraction"
+          },
+          "Border": ";;;;;;;solid:Black",
+          "Brush": "solid:",
+          "Components": {
+            "0": {
+              "Ident": "StiText",
+              "Name": "Company",
+              "ClientRectangle": "0,0,18,0.65",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "{CompanyInfo.CompanyName}"
+              },
+              "Font": ";12;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            },
+            "1": {
+              "Ident": "StiText",
+              "Name": "Heading",
+              "ClientRectangle": "0,0.7,18,1",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "Outpatient appointments"
+              },
+              "Font": ";20;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            },
+            "2": {
+              "Ident": "StiText",
+              "Name": "Subtitle",
+              "ClientRectangle": "0,1.75,18,0.65",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "Booking totals by appointment date, doctor and status"
+              },
+              "Font": ";10;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            }
+          },
+          "DataSourceName": "CompanyInfo"
+        },
+        "1": {
+          "Ident": "StiDataBand",
+          "Name": "ReportFilters",
+          "CanGrow": true,
+          "ClientRectangle": "0,0,0,1.15",
+          "Interaction": {
+            "Ident": "StiBandInteraction"
+          },
+          "Border": ";;;;;;;solid:Black",
+          "Brush": "solid:",
+          "Components": {
+            "0": {
+              "Ident": "StiText",
+              "Name": "Dates",
+              "ClientRectangle": "0,0,18,0.55",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "From: {Filters.DateFrom}     To: {Filters.DateTo}"
+              },
+              "Font": ";9;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            },
+            "1": {
+              "Ident": "StiText",
+              "Name": "Scope",
+              "ClientRectangle": "0,0.55,18,0.55",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "Doctor: {Filters.Doctor}     Status: {Filters.Status}"
+              },
+              "Font": ";9;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            }
+          },
+          "DataSourceName": "Filters"
+        },
+        "2": {
+          "Ident": "StiHeaderBand",
+          "Name": "ColumnHeaders",
+          "CanGrow": true,
+          "ClientRectangle": "0,0,0,0.8",
+          "Interaction": {
+            "Ident": "StiInteraction"
+          },
+          "Border": ";;;;;;;solid:Black",
+          "Brush": "solid:",
+          "Components": {
+            "0": {
+              "Ident": "StiText",
+              "Name": "AppointmentDateLabel",
+              "ClientRectangle": "0,0,3.6,0.75",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "Date"
+              },
+              "Font": ";11;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            },
+            "1": {
+              "Ident": "StiText",
+              "Name": "DoctorLabel",
+              "ClientRectangle": "3.6,0,7,0.75",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "Doctor"
+              },
+              "Font": ";11;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            },
+            "2": {
+              "Ident": "StiText",
+              "Name": "StatusLabel",
+              "ClientRectangle": "10.6,0,3.6,0.75",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "Status"
+              },
+              "Font": ";11;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            },
+            "3": {
+              "Ident": "StiText",
+              "Name": "AppointmentsLabel",
+              "ClientRectangle": "14.2,0,3.8,0.75",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "Appointments"
+              },
+              "Font": ";11;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            }
+          }
+        },
+        "3": {
+          "Ident": "StiDataBand",
+          "Name": "AppointmentRows",
+          "CanGrow": true,
+          "ClientRectangle": "0,0,0,0.7",
+          "Interaction": {
+            "Ident": "StiBandInteraction"
+          },
+          "Border": ";;;;;;;solid:Black",
+          "Brush": "solid:",
+          "Components": {
+            "0": {
+              "Ident": "StiText",
+              "Name": "AppointmentDateValue",
+              "ClientRectangle": "0,0,3.6,0.7",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "{Records.AppointmentDate}"
+              },
+              "Font": ";10;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            },
+            "1": {
+              "Ident": "StiText",
+              "Name": "DoctorValue",
+              "ClientRectangle": "3.6,0,7,0.7",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "{Records.Doctor}"
+              },
+              "Font": ";10;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            },
+            "2": {
+              "Ident": "StiText",
+              "Name": "StatusValue",
+              "ClientRectangle": "10.6,0,3.6,0.7",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "{Records.Status}"
+              },
+              "Font": ";10;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            },
+            "3": {
+              "Ident": "StiText",
+              "Name": "AppointmentsValue",
+              "ClientRectangle": "14.2,0,3.8,0.7",
+              "Interaction": {
+                "Ident": "StiInteraction"
+              },
+              "Text": {
+                "Value": "{Records.Appointments}"
+              },
+              "Font": ";10;;",
+              "Border": ";;;;;;;solid:Black",
+              "Brush": "solid:",
+              "TextBrush": "solid:Black"
+            }
+          },
+          "DataSourceName": "Records"
+        }
+      }
+    }
+  }
+}

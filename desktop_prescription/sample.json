@@ -1,0 +1,22 @@
+{
+  "Prescription": [
+    {
+      "Clinic": "Sample Clinic",
+      "Patient": "Sample Patient",
+      "PatientId": "DEMO-001",
+      "Doctor": "Sample Doctor",
+      "Date": "16 Dec 2026"
+    }
+  ],
+  "Medicines": [
+    {
+      "Number": "1",
+      "Name": "Example medicine",
+      "Dose": "Sample dose",
+      "Frequency": "Sample frequency",
+      "Days": "Sample duration",
+      "Timing": "Sample timing",
+      "Instructions": "Example instructions"
+    }
+  ]
+}
