@@ -1,5 +1,6 @@
 from contextlib import closing
 from datetime import datetime
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
@@ -47,6 +48,14 @@ def archive_path(book_code, target_drive=None):
         raise ValueError("Invalid book code")
     label = book_code + source_drive()
     path = backup_root(target_drive) / label / f"{label}.zip"
+    if path.resolve() != path:
+        raise ValueError("Invalid backup location")
+    return path
+
+
+def all_backup_path(target_drive=None):
+    drive = source_drive()
+    path = backup_root(target_drive) / f"AllBack{drive}" / f"All{drive}.zip"
     if path.resolve() != path:
         raise ValueError("Invalid backup location")
     return path
@@ -111,16 +120,19 @@ def _write_book(archive, source, code, staging, prefix=""):
 def _publish_backup(draft, destination, companies):
     now = datetime.now().astimezone()
     names = ", ".join(sorted(set(companies), key=str.casefold)) or "No books"
-    readme = draft.parent / "ReadMe.txt"
-    readme.write_text(
-        f"Backup Date: {now.date()}\n"
-        f"Backup Time: {now.isoformat(timespec='seconds').split('T', 1)[1]}\n"
-        f"Source Drive: {source_drive()}:\n"
-        f"Company Name(s): {names}\n",
-        encoding="utf-8",
-    )
-    draft.replace(destination)
-    readme.replace(destination.parent / readme.name)
+    tmp_readme = destination.parent / f".ReadMe.{uuid4().hex}.tmp"
+    try:
+        tmp_readme.write_text(
+            f"Backup Date: {now.date()}\n"
+            f"Backup Time: {now.isoformat(timespec='seconds').split('T', 1)[1]}\n"
+            f"Source Drive: {source_drive()}:\n"
+            f"Company Name(s): {names}\n",
+            encoding="utf-8",
+        )
+        os.replace(draft, destination)
+        os.replace(tmp_readme, destination.parent / "ReadMe.txt")
+    finally:
+        tmp_readme.unlink(missing_ok=True)
 
 
 def _verified_zip(archive):
@@ -133,45 +145,48 @@ def backup_book(book_code, target_drive=None):
         book = get_book(registry, book_code)
         destination = archive_path(book_code, target_drive)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=destination.parent) as temp:
-            stage = Path(temp)
-            draft = stage / destination.name
-            with ZipFile(draft, "w", ZIP_DEFLATED) as archive:
-                company = _write_book(archive, company_path(book), book_code, stage)
-            with ZipFile(draft) as archive:
-                _zip_members(archive, book_code)
-            _publish_backup(draft, destination, [company])
+        tmp_zip = destination.parent / f".{destination.name}.{uuid4().hex}.tmp"
+        try:
+            with TemporaryDirectory(dir=destination.parent) as temp:
+                stage = Path(temp)
+                with ZipFile(tmp_zip, "w", ZIP_DEFLATED) as archive:
+                    company = _write_book(archive, company_path(book), book_code, stage)
+                with ZipFile(tmp_zip) as archive:
+                    _zip_members(archive, book_code)
+                _publish_backup(tmp_zip, destination, [company])
+        finally:
+            tmp_zip.unlink(missing_ok=True)
     return {"book_code": book_code, "backup_zip_path": str(destination)}
 
 
 def backup_all_books(target_drive=None):
-    drive = source_drive()
-    destination = backup_root(target_drive) / f"AllBack{drive}" / f"All{drive}.zip"
-    if destination.resolve() != destination:
-        raise ValueError("Invalid backup location")
+    destination = all_backup_path(target_drive)
     destination.parent.mkdir(parents=True, exist_ok=True)
     companies = []
-    with _active_lock, TemporaryDirectory(dir=destination.parent) as temp:
-        stage = Path(temp)
-        draft = stage / destination.name
-        # Prevent book registration changes while taking the registry and Data snapshots.
-        with closing(connect_existing(PROFILE_DB)) as registry, registry:
-            registry.execute("BEGIN IMMEDIATE")
-            profile_snapshot = stage / "Profile.db"
-            snapshot_database(PROFILE_DB, profile_snapshot)
-            with ZipFile(draft, "w", ZIP_DEFLATED) as archive:
-                archive.write(profile_snapshot, "Profile.db")
-                for folder in sorted(DATA_DIR.glob("*")):
-                    code = folder.name
-                    if not BOOK_CODE.fullmatch(code) or not folder.is_dir():
-                        continue
-                    database = folder / f"{code}.db"
-                    if folder.resolve() != DATA_DIR.resolve() / code or database.resolve() != folder.resolve() / database.name:
-                        raise ValueError(f"Invalid database location for book {code}")
-                    companies.append(_write_book(archive, database, code, stage, prefix=f"Data/{code}/"))
-        with ZipFile(draft) as archive:
-            _verified_zip(archive)
-        _publish_backup(draft, destination, companies)
+    tmp_zip = destination.parent / f".{destination.name}.{uuid4().hex}.tmp"
+    try:
+        with _active_lock, TemporaryDirectory(dir=destination.parent) as temp:
+            stage = Path(temp)
+            # Prevent book registration changes while taking the registry and Data snapshots.
+            with closing(connect_existing(PROFILE_DB)) as registry, registry:
+                registry.execute("BEGIN IMMEDIATE")
+                profile_snapshot = stage / "Profile.db"
+                snapshot_database(PROFILE_DB, profile_snapshot)
+                with ZipFile(tmp_zip, "w", ZIP_DEFLATED) as archive:
+                    archive.write(profile_snapshot, "Profile.db")
+                    for folder in sorted(DATA_DIR.glob("*")):
+                        code = folder.name
+                        if not BOOK_CODE.fullmatch(code) or not folder.is_dir():
+                            continue
+                        database = folder / f"{code}.db"
+                        if folder.resolve() != DATA_DIR.resolve() / code or database.resolve() != folder.resolve() / database.name:
+                            raise ValueError(f"Invalid database location for book {code}")
+                        companies.append(_write_book(archive, database, code, stage, prefix=f"Data/{code}/"))
+            with ZipFile(tmp_zip) as archive:
+                _verified_zip(archive)
+            _publish_backup(tmp_zip, destination, companies)
+    finally:
+        tmp_zip.unlink(missing_ok=True)
     return {"backup_zip_path": str(destination), "book_count": len(companies)}
 
 

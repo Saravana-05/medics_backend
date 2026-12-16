@@ -2,9 +2,10 @@ from contextlib import closing, contextmanager
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import re
 import shutil
-import sqlite3
+from app.core.local_libsql import DatabaseError, IntegrityError
 from threading import Condition, RLock
 from uuid import uuid4
 
@@ -165,12 +166,12 @@ def create_book_schema(database_path):
             company.execute(definition[0])
 
 
-def create_book(financial_year, company_name, short_code=None, start_date=None):
+def create_book(financial_year, company_name, short_code=None, start_date=None, *, settings=None):
     financial_year = financial_year.strip()
     company_name = company_name.strip()
     prefix = _year_prefix(financial_year)
-    if not company_name:
-        raise ValueError("Company name is required")
+    if not company_name or len(company_name) > 50:
+        raise ValueError("Business Name is required and must be 50 characters or fewer")
     if start_date is None:
         start_date = f"{financial_year[:4]}-04-01"
     try:
@@ -210,6 +211,9 @@ def create_book(financial_year, company_name, short_code=None, start_date=None):
                         "INSERT INTO company_info (company_name, financial_year, short_code, book_code, start_date) "
                         "VALUES (?, ?, ?, ?, ?)", (*values, start_date)
                     )
+                    if settings is not None:
+                        company.execute("CREATE TABLE IF NOT EXISTS book_settings (id INTEGER PRIMARY KEY, settings TEXT NOT NULL)")
+                        company.execute("INSERT INTO book_settings VALUES (1, ?)", (json.dumps(settings),))
                 cursor = connection.execute(
                     "INSERT INTO books (company_name, financial_year, short_code, book_code, database_path, is_deleted) "
                     "VALUES (?, ?, ?, ?, ?, 0)", (*values, str(database_path))
@@ -227,8 +231,11 @@ def create_book(financial_year, company_name, short_code=None, start_date=None):
 
 def list_books(include_deleted=False):
     ensure_profile_schema()
-    condition = "" if include_deleted else "WHERE is_deleted = 0"
     with closing(connect_existing(PROFILE_DB, "ro")) as connection:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(books)")}
+        condition = "" if include_deleted else "WHERE is_deleted = 0"
+        if condition and "is_hidden" in columns:
+            condition += " AND is_hidden = 0"
         return [dict(row) for row in connection.execute(
             f"SELECT {BOOK_COLUMNS} FROM books {condition} ORDER BY created_at DESC, id DESC"
         )]
@@ -290,10 +297,16 @@ def company_connection(book_code, *, write=False, check_same_thread=True):
                 _connection_idle.notify_all()
 
 
-def wait_for_book_connections(book_code):
+def wait_for_book_connections(book_code, timeout=5):
     with _connection_idle:
-        if not _connection_idle.wait_for(lambda: book_code not in _book_connections, timeout=5):
+        if not _connection_idle.wait_for(lambda: book_code not in _book_connections, timeout=timeout):
             raise OSError("The book database is busy. Try again when the current operation finishes.")
+
+
+def wait_for_all_book_connections(timeout=1):
+    with _connection_idle:
+        if not _connection_idle.wait_for(lambda: not _book_connections, timeout=timeout):
+            raise OSError("A book database operation is currently in progress. Try again when it finishes.")
 
 
 def get_active_db_connection(book_code=None):
@@ -322,7 +335,7 @@ def get_active_book(book_code=None):
     with _active_lock:
         try:
             return open_book(resolve_active_code(book_code), remember=False)
-        except (LookupError, FileNotFoundError, ValueError, sqlite3.DatabaseError):
+        except (LookupError, FileNotFoundError, ValueError, DatabaseError):
             if book_code is None:
                 close_book()
             return None
@@ -379,5 +392,5 @@ def safe_delete_record(db_path, table_name, record_id):
             with connection:
                 result = connection.execute(f'DELETE FROM "{table_name}" WHERE id = ?', (record_id,))
             return bool(result.rowcount)
-        except sqlite3.IntegrityError as error:
+        except IntegrityError as error:
             raise ValueError("Cannot delete: record is referenced by other data") from error

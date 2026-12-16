@@ -29,6 +29,10 @@ def _database_call(action, *args, **kwargs):
         raise sqlite3.OperationalError(message) from error
 
 
+DatabaseError = sqlite3.DatabaseError
+IntegrityError = sqlite3.IntegrityError
+
+
 class LocalLibSQLDialect(SQLiteDialect_pysqlite):
     driver = "local_libsql"
     supports_statement_cache = True
