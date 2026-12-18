@@ -11,7 +11,7 @@ from time import monotonic
 from uuid import uuid4
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
-from app.core.config import BASE_DIR, DATA_DIR, PROFILE_DB
+from app.core.config import BASE_DIR, DATA_DIR, IS_FROZEN, PROFILE_DB
 from app.services.book_service import (
     BOOK_CODE, _active_lock, company_path, connect_existing, ensure_profile_schema,
     company_code_conflicts, generate_book_code, get_book, snapshot_database, sync_profile_mirror, wait_for_book_connections,
@@ -453,7 +453,7 @@ def _restore_target(registry, book_code, metadata, confirm_overwrite):
             return generate_book_code(metadata["financial_year"], connection=registry)
         if not confirm_overwrite:
             raise OverwriteRequired(book_code, metadata["company_name"])
-        if existing:
+        if existing and not IS_FROZEN:
             registered = Path(existing["database_path"] or "")
             if registered.is_file() and registered.resolve() != destination.resolve():
                 raise ValueError("The existing book is stored outside its Data folder")

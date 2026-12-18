@@ -9,7 +9,7 @@ from app.core.local_libsql import DatabaseError, IntegrityError
 from threading import Condition, RLock
 from uuid import uuid4
 
-from app.core.config import DATA_DIR, PROFILE_DB, PROFILE_MIRROR_DB, TEMPLATE_DB
+from app.core.config import DATA_DIR, IS_FROZEN, PROFILE_DB, PROFILE_MIRROR_DB, TEMPLATE_DB
 from app.core.local_libsql import connect as connect_libsql
 
 
@@ -254,7 +254,8 @@ def company_path(book):
     code = book["book_code"]
     if not BOOK_CODE.fullmatch(code):
         raise ValueError("Invalid book code")
-    if book["database_path"]:
+    # Portable desktop copies can retain registry paths from the original drive.
+    if not IS_FROZEN and book["database_path"]:
         stored = Path(book["database_path"])
         if stored.is_absolute() and stored.name.casefold() == f"{code}.db".casefold() and stored.is_file():
             return stored

@@ -1,7 +1,19 @@
 import os
+import sys
 from pathlib import Path
 
-BACKEND_DIR = Path(__file__).resolve().parents[2]
+IS_FROZEN = getattr(sys, "frozen", False)
+BUNDLE_DIR = Path(sys._MEIPASS) if IS_FROZEN else Path(__file__).resolve().parents[2]
+
+
+def _desktop_project_root():
+    directory = Path(sys.executable).resolve().parent
+    if (directory / "Protos").is_dir() or not (directory.parent / "Protos").is_dir():
+        return directory
+    return directory.parent
+
+
+BACKEND_DIR = _desktop_project_root() / "medics_backend" if IS_FROZEN else BUNDLE_DIR
 
 
 def load_setting(name, default):
@@ -21,11 +33,11 @@ def load_setting(name, default):
     return default
 
 
-BASE_DIR = Path(load_setting("EMEDIX_PROJECT_ROOT", str(BACKEND_DIR.parent)))
+BASE_DIR = BACKEND_DIR.parent if IS_FROZEN else Path(load_setting("EMEDIX_PROJECT_ROOT", str(BACKEND_DIR.parent)))
 FRONTEND_ORIGIN = load_setting("EMEDIX_FRONTEND_ORIGIN", "").rstrip("/")
 
 # Database directories
-PROTOS_DIR = Path(load_setting("EMEDIX_DB_DIR", str(BASE_DIR / "Protos")))
+PROTOS_DIR = BASE_DIR / "Protos" if IS_FROZEN else Path(load_setting("EMEDIX_DB_DIR", str(BASE_DIR / "Protos")))
 DATA_DIR = BASE_DIR / "Data"
 
 # Database files

@@ -5,15 +5,18 @@ from zipfile import BadZipFile
 
 from fastapi import FastAPI, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from app.services import file_management
 
 from app.routers import op_appointments, personnel_router
 from app.routers.clinical_workspace import router as clinical_workspace_router
-from app.core.config import FRONTEND_ORIGIN
+from app.routers.restore import router as restore_router
+from app.core.config import BUNDLE_DIR, FRONTEND_ORIGIN
 from app.services.book_archive import (
     OverwriteRequired, clear_inspected_archives, inspect_uploaded_backup, list_backups,
-    restore_all_books, restore_book, restore_create_book, restore_inspected_backup, source_drive,
+    source_drive,
 )
 from app.services.book_service import (
     close_book, create_book, delete_book, ensure_profile_schema, get_active_book, list_books, open_book, resolve_active_code,
@@ -35,6 +38,7 @@ app = FastAPI(title="E-Medix Backend", lifespan=lifespan)
 app.include_router(personnel_router)
 app.include_router(clinical_workspace_router)
 app.include_router(op_appointments.router)
+app.include_router(restore_router)
 frontend_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
 if FRONTEND_ORIGIN:
     frontend_origins.append(FRONTEND_ORIGIN)
@@ -79,8 +83,19 @@ class OpenBookRequest(BaseModel):
     book_code: str
 
 
+UI_DIR = (BUNDLE_DIR / "ui").resolve()
+UI_INDEX = UI_DIR / "index.html"
+
+
+@app.get("/health", include_in_schema=False)
+def health():
+    return {"status": "ok"}
+
+
 @app.get("/")
 def home():
+    if UI_INDEX.is_file():
+        return FileResponse(UI_INDEX)
     return {"message": "E-Medix Backend is running successfully"}
 
 
@@ -180,13 +195,6 @@ class BackupCopyRequest(BaseModel):
 class BackupHistoryRefreshRequest(BaseModel):
     scope: Literal["current_book", "all_data"] = "current_book"
     book_code: str | None = None
-
-
-class RestoreCreateRequest(OpenBookRequest):
-    mode: Literal["all", "local"]
-    backup_zip_path: str | None = None
-    temp_token: str | None = None
-    confirm_overwrite: bool = False
 
 
 def require_active_book(book_code, header):
@@ -302,12 +310,6 @@ def backup_all(request: BackupAllRequest):
     return archive_response(file_management.backup_all, request.target_drive, request.backup_user)
 
 
-@app.post("/api/v1/books/restore")
-def restore_current_book(request: BookArchiveRequest, x_book_code: str | None = Header(default=None)):
-    archive_response(require_active_book, request.book_code, x_book_code)
-    return archive_response(restore_book, request.book_code, request.target_drive)
-
-
 @app.get("/api/v1/books/backups")
 def available_backups(target_drive: str | None = None, mode: Literal["all", "local"] = "local"):
     return archive_response(list_backups, target_drive, mode)
@@ -323,22 +325,17 @@ def inspect_backup(file: UploadFile):
         file.file.close()
 
 
-@app.post("/api/v1/books/restore-create")
-def restore_new_book(request: RestoreCreateRequest):
-    if bool(request.temp_token) == bool(request.backup_zip_path):
-        raise HTTPException(status_code=400, detail="Select exactly one backup source")
-    if request.temp_token:
-        return archive_response(restore_inspected_backup, request.temp_token, request.mode, request.book_code, request.confirm_overwrite)
-    return archive_response(restore_create_book, request.backup_zip_path, request.mode, request.book_code, request.confirm_overwrite)
+if UI_INDEX.is_file():
+    if (UI_DIR / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=UI_DIR / "assets"), name="ui-assets")
 
-
-class RestoreAllRequest(BaseModel):
-    backup_zip_path: str | None = None
-    temp_token: str | None = None
-
-
-@app.post("/api/v1/books/restore-all")
-def restore_all(request: RestoreAllRequest):
-    if bool(request.temp_token) == bool(request.backup_zip_path):
-        raise HTTPException(status_code=400, detail="Select exactly one backup source")
-    return archive_response(restore_all_books, request.backup_zip_path, request.temp_token)
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_ui(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        candidate = (UI_DIR / full_path).resolve()
+        if not candidate.is_relative_to(UI_DIR):
+            raise HTTPException(status_code=404, detail="Not Found")
+        if candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(UI_INDEX)
