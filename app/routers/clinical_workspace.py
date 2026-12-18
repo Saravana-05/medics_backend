@@ -269,7 +269,7 @@ def delete_desk_entry(collection: str, entry_id: str, book_code: BookCode = None
     return Response(status_code=204)
 
 
-# Temporary client demo endpoints. All edits stay in the demo book.
+# Business credentials are stored in the explicitly selected financial-year book.
 _DEMO_CREDENTIALS = {
     "legal": ("Firm_Profile", "Legal_Persons"),
     "registrations": ("Reg_And_License", "Renewals"),
@@ -279,20 +279,27 @@ _DEMO_CREDENTIALS = {
 
 
 @contextmanager
-def demo_credentials_db(book_code, *, write=False):
-    if book_code != "26-27-007":
-        raise HTTPException(404, "Demo preview unavailable")
-    with company_connection(book_code, write=write) as (book, db):
-        if book["company_name"] != "Client Demo Hospital":
-            raise HTTPException(404, "Demo preview unavailable")
-        yield db
+def credentials_db(book_code, *, write=False):
+    if not book_code:
+        raise HTTPException(400, "Open a book first")
+    try:
+        with company_connection(book_code, write=write) as (_, db):
+            available = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+            required = {name for tables in _DEMO_CREDENTIALS.values() for name in tables}
+            required.add("Business_Credentials_Draft")
+            if required - available:
+                raise HTTPException(409, "Business Credentials tables are unavailable in the selected book.")
+            yield db
+    except (FileNotFoundError, LookupError) as error:
+        raise HTTPException(404, "The selected book is unavailable") from error
 
 
 @router.get("/demo-credentials/{section}")
+@router.get("/business-credentials/{section}")
 def demo_credentials(section: str, book_code: BookCode = None):
     if section not in _DEMO_CREDENTIALS:
         raise HTTPException(404, "Demo section unavailable")
-    with demo_credentials_db(book_code) as db:
+    with credentials_db(book_code) as db:
         return {"tables": {
             name: [dict(row) for row in db.execute(f'SELECT * FROM "{name}"')]
             for name in _DEMO_CREDENTIALS[section]
@@ -300,11 +307,12 @@ def demo_credentials(section: str, book_code: BookCode = None):
 
 
 @router.put("/demo-credentials/{section}")
+@router.put("/business-credentials/{section}")
 def save_demo_credentials(section: str, payload: dict, book_code: BookCode = None):
     tables = payload.get("tables")
     if section not in _DEMO_CREDENTIALS or not isinstance(tables, dict) or set(tables) - set(_DEMO_CREDENTIALS[section]):
         raise HTTPException(400, "Invalid demo credentials section")
-    with demo_credentials_db(book_code, write=True) as db:
+    with credentials_db(book_code, write=True) as db:
         db.execute("BEGIN IMMEDIATE")
         for table, records in tables.items():
             schema = db.execute(f'PRAGMA table_info("{table}")').fetchall()
@@ -325,16 +333,18 @@ def save_demo_credentials(section: str, payload: dict, book_code: BookCode = Non
 
 
 @router.get("/demo-credentials/drafts/{browser}")
+@router.get("/business-credentials/drafts/{browser}")
 def demo_credentials_drafts(browser: str, book_code: BookCode = None):
-    with demo_credentials_db(book_code) as db:
+    with credentials_db(book_code) as db:
         return {row["kind"]: json.loads(row["payload"]) for row in db.execute(
             "SELECT kind, payload FROM Business_Credentials_Draft WHERE browser_id=?", (browser,)
         )}
 
 
 @router.put("/demo-credentials/drafts/{browser}/{kind}")
+@router.put("/business-credentials/drafts/{browser}/{kind}")
 def save_demo_credentials_draft(browser: str, kind: str, payload: dict, book_code: BookCode = None):
-    with demo_credentials_db(book_code, write=True) as db:
+    with credentials_db(book_code, write=True) as db:
         db.execute(
             "INSERT INTO Business_Credentials_Draft (browser_id,kind,payload) VALUES (?,?,?) "
             "ON CONFLICT(browser_id,kind) DO UPDATE SET payload=excluded.payload",
