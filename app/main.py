@@ -305,6 +305,20 @@ def copy_backup_file(request: BackupCopyRequest, x_book_code: str | None = Heade
     return archive_response(file_management.copy_file, request.path, None, code)
 
 
+@app.get("/api/v1/books/backup/download")
+def download_backup(
+    scope: Literal["current_book", "all_data"] = "current_book",
+    book_code: str | None = None,
+    x_book_code: str | None = Header(default=None),
+):
+    if scope == "current_book":
+        if not book_code or not x_book_code:
+            raise HTTPException(400, "Select the book before downloading")
+        archive_response(require_active_book, book_code, x_book_code)
+    path = archive_response(file_management.server_backup_download, scope, book_code)
+    return FileResponse(path, filename=path.name, media_type="application/zip")
+
+
 @app.post("/api/v1/books/backup-all")
 def backup_all(request: BackupAllRequest):
     return archive_response(file_management.backup_all, request.target_drive, request.backup_user)

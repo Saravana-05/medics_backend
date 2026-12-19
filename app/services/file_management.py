@@ -182,6 +182,11 @@ def list_mounted_drives():
     """Detect mounted Windows fixed and removable drives using Win32 APIs."""
     src_drive = archive.source_drive()
     drives = []
+    if archive.server_backup_mode():
+        return {"source_drive": src_drive, "drives": [
+            {"letter": "SERVER", "drive": "Server Storage", "root": str(archive.backup_root()),
+             "label": "Server Storage", "is_removable": False}
+        ]}
     if os.name == "nt":
         kernel32 = ctypes.windll.kernel32
         kernel32.GetLogicalDriveStringsW.argtypes = (wintypes.DWORD, wintypes.LPWSTR)
@@ -241,7 +246,7 @@ def list_mounted_drives():
 
 
 def _require_mounted_drive(target_drive):
-    letter = _normalize_drive_letter(target_drive)
+    letter = "SERVER" if archive.server_backup_mode() and target_drive == "SERVER" else _normalize_drive_letter(target_drive)
     mounted = {item["letter"]: item for item in list_mounted_drives()["drives"]}
     if letter not in mounted:
         raise FileNotFoundError(f"Drive {letter}: is unavailable or unplugged")
@@ -748,6 +753,12 @@ def _expected_backup_zip(scope, drive_letter, code=None):
 
 
 def open_folder(folder, scope=None, code=None):
+    if archive.server_backup_mode():
+        expected = _expected_backup_zip(scope, "SERVER", code).parent
+        if Path(folder) != expected:
+            raise ValueError("Destination must match the configured backup folder")
+        expected.mkdir(parents=True, exist_ok=True)
+        return {"opened": False, "path": str(expected), "foregrounded": False}
     if os.name != "nt":
         raise ValueError("Opening the backup folder requires Windows.")
     norm_path = os.path.normpath(folder)
@@ -774,7 +785,18 @@ def open_folder(folder, scope=None, code=None):
     return {"opened": True, "path": norm_path, "foregrounded": foregrounded}
 
 
+def server_backup_download(scope, code=None):
+    if not archive.server_backup_mode():
+        raise ValueError("Server downloads are available in server mode only")
+    path = _expected_backup_zip(scope, "SERVER", code)
+    if not path.is_file():
+        raise FileNotFoundError("Backup ZIP file was not found. Create a backup first.")
+    return path
+
+
 def copy_file(file_path, scope=None, code=None):
+    if archive.server_backup_mode():
+        raise ValueError("Use Download ZIP for server backups.")
     if os.name != "nt":
         raise ValueError("Copying files to the Windows clipboard requires Windows.")
     norm_path = os.path.normpath(file_path)

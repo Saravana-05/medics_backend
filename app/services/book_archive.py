@@ -11,7 +11,7 @@ from time import monotonic
 from uuid import uuid4
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
-from app.core.config import BASE_DIR, DATA_DIR, IS_FROZEN, PROFILE_DB
+from app.core.config import BASE_DIR, DATA_DIR, IS_FROZEN, PROFILE_DB, load_setting
 from app.services.book_service import (
     BOOK_CODE, _active_lock, company_path, connect_existing, ensure_profile_schema,
     company_code_conflicts, generate_book_code, get_book, snapshot_database, sync_profile_mirror, wait_for_book_connections,
@@ -23,7 +23,13 @@ _inspected_lock = Lock()
 _inspection_lifetime = 30 * 60
 
 
+def server_backup_mode():
+    return load_setting("APP_DEPLOYMENT_MODE", "local" if os.name == "nt" else "cloud").lower() in {"cloud", "server"}
+
+
 def source_drive():
+    if server_backup_mode():
+        return "SERVER"
     drive = PureWindowsPath(str(BASE_DIR)).drive
     if not re.fullmatch(r"[A-Za-z]:", drive):
         raise ValueError("The project must be on a Windows drive to use drive-based backups")
@@ -31,6 +37,13 @@ def source_drive():
 
 
 def backup_root(target_drive=None):
+    if server_backup_mode():
+        if target_drive not in (None, "", "SERVER"):
+            raise ValueError("Select Server Storage for online backups")
+        root = Path(load_setting("BACKUP_ROOT", str(BASE_DIR / "Backup" / "E-medix")))
+        if not root.is_absolute():
+            raise ValueError("BACKUP_ROOT must be an absolute server path")
+        return root.resolve()
     drive = source_drive() if target_drive is None else target_drive.strip().rstrip("\\:").upper()
     if not re.fullmatch(r"[A-Z]", drive):
         raise ValueError("Enter a single target drive letter, such as D")
