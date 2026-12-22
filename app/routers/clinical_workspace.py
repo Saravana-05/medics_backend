@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import logging
 from typing import Annotated
@@ -7,7 +7,8 @@ from uuid import uuid4
 from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from app.services.book_service import company_connection
+from app.services.book_service import company_connection, connect_existing
+from app.core.config import TEMPLATE_DB
 
 
 logger = logging.getLogger(__name__)
@@ -278,17 +279,50 @@ _DEMO_CREDENTIALS = {
 }
 
 
+def initialize_credentials(db):
+    # A reserved draft key records initialization per book, including empty sections.
+    marker = ("__emedix_credentials__", "template_initialized")
+    db.execute("BEGIN IMMEDIATE")
+    if db.execute(
+        "SELECT 1 FROM Business_Credentials_Draft WHERE browser_id=? AND kind=?", marker
+    ).fetchone():
+        db.commit()
+        return
+
+    with closing(connect_existing(TEMPLATE_DB, "ro")) as template:
+        for tables in _DEMO_CREDENTIALS.values():
+            # Existing sections may contain user edits or intentionally removed rows.
+            if any(db.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() for name in tables):
+                continue
+            for name in tables:
+                source_columns = {row["name"] for row in template.execute(f'PRAGMA table_info("{name}")')}
+                columns = [row["name"] for row in db.execute(f'PRAGMA table_info("{name}")')
+                           if row["name"] in source_columns]
+                if not columns:
+                    continue
+                fields = ", ".join(f'"{column}"' for column in columns)
+                placeholders = ", ".join("?" for _ in columns)
+                rows = template.execute(f'SELECT {fields} FROM "{name}"').fetchall()
+                for row in rows:
+                    db.execute(f'INSERT INTO "{name}" ({fields}) VALUES ({placeholders})',
+                               tuple(row[column] for column in columns))
+    db.execute("INSERT INTO Business_Credentials_Draft (browser_id,kind,payload) VALUES (?,?,?)",
+               (*marker, "true"))
+    db.commit()
+
+
 @contextmanager
 def credentials_db(book_code, *, write=False):
     if not book_code:
         raise HTTPException(400, "Open a book first")
     try:
-        with company_connection(book_code, write=write) as (_, db):
+        with company_connection(book_code, write=True) as (_, db):
             available = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
             required = {name for tables in _DEMO_CREDENTIALS.values() for name in tables}
             required.add("Business_Credentials_Draft")
             if required - available:
                 raise HTTPException(409, "Business Credentials tables are unavailable in the selected book.")
+            initialize_credentials(db)
             yield db
     except (FileNotFoundError, LookupError) as error:
         raise HTTPException(404, "The selected book is unavailable") from error
@@ -300,10 +334,27 @@ def demo_credentials(section: str, book_code: BookCode = None):
     if section not in _DEMO_CREDENTIALS:
         raise HTTPException(404, "Demo section unavailable")
     with credentials_db(book_code) as db:
-        return {"tables": {
+        tables = {
             name: [dict(row) for row in db.execute(f'SELECT * FROM "{name}"')]
             for name in _DEMO_CREDENTIALS[section]
-        }}
+        }
+        if section == "legal" and not tables["Firm_Profile"]:
+            # New books contain the credential schema, but no firm history yet.
+            # Present an editable initial profile using only this book's identity.
+            company = db.execute(
+                "SELECT company_name, short_code FROM company_info WHERE book_code=?",
+                (book_code,),
+            ).fetchone()
+            if company is None:
+                raise HTTPException(409, "Company information is unavailable")
+            tables["Firm_Profile"] = [{
+                "Firm_ID": 1,
+                "Firm_History_ID": 1,
+                "Firm_Name": company["company_name"],
+                "Firm_Short_Name": company["short_code"],
+                "Legal_Current_Status": "Current",
+            }]
+        return {"tables": tables}
 
 
 @router.put("/demo-credentials/{section}")

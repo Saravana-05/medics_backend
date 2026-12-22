@@ -73,11 +73,14 @@ def call(action, *args):
 
 
 def archive_paths(drive, mode, code=None):
-    if not drive.strip().rstrip(":").isalpha() or len(drive.strip().rstrip(":")) != 1:
+    if archive.server_backup_mode():
+        if drive != "SERVER":
+            raise ValueError("Select Server Storage.")
+    elif not drive.strip().rstrip(":").isalpha() or len(drive.strip().rstrip(":")) != 1:
         raise ValueError("Select a valid drive.")
     for found_code, path in archive._backup_files(drive, "all" if mode == "all" else "local"):
         if mode == "all":
-            suffix = path.parent.name[-1:].upper()
+            suffix = "SERVER" if path.parent.name.casefold() == "allbackserver" else path.parent.name[-1:].upper()
             if path.parent.name.casefold() != ("AllBack" + suffix).casefold() or path.name.casefold() != ("All" + suffix + ".zip").casefold():
                 continue
         elif (code and found_code != code) or path.stem.casefold() != path.parent.name.casefold():
@@ -150,7 +153,7 @@ def inspect_archive(path, mode, required_code=None):
     if backup_stamp(path).st_mtime_ns != stamp.st_mtime_ns:
         raise FileNotFoundError(CHANGED)
     with closing(books.connect_existing(books.PROFILE_DB, "ro")) as registry:
-        return [{"drive": path.drive.rstrip(":").upper(), "folder_path": str(path.parent),
+        return [{"drive": "SERVER" if archive.server_backup_mode() else path.drive.rstrip(":").upper(), "folder_path": str(path.parent),
                  "file_name": path.name, "full_path": str(path), "mtime": stamp.st_mtime,
                  "modified_at": datetime.fromtimestamp(stamp.st_mtime).astimezone().isoformat(),
                  "status": "Last & Live", "exists_live": exists(registry, row),
@@ -262,7 +265,7 @@ class CurrentSource(BaseModel):
 
 def verified_path(request):
     path = Path(request.full_path)
-    if not path.is_absolute() or path not in archive_paths(path.drive, "year", request.book_code):
+    if not path.is_absolute() or path not in archive_paths("SERVER" if archive.server_backup_mode() else path.drive, "year", request.book_code):
         raise FileNotFoundError(CHANGED)
     return path, backup_stamp(path, request.expected_mtime)
 
@@ -289,7 +292,8 @@ def open_current_folder(request: Folder, x_book_code: str = Header(default="")):
         raise HTTPException(400, "Select the active book backup folder.")
     if not folder.is_dir() or folder.resolve() != folder:
         raise HTTPException(404, "The backup folder is unavailable.")
-    call(files._open_explorer_foreground, str(folder))
+    if not archive.server_backup_mode():
+        call(files._open_explorer_foreground, str(folder))
     return {"path": str(folder)}
 
 

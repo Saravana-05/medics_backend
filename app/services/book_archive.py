@@ -40,7 +40,7 @@ def backup_root(target_drive=None):
     if server_backup_mode():
         if target_drive not in (None, "", "SERVER"):
             raise ValueError("Select Server Storage for online backups")
-        root = Path(load_setting("BACKUP_ROOT", str(BASE_DIR / "Backup" / "E-medix")))
+        root = Path(load_setting("BACKUP_ROOT", str(BASE_DIR.parent / "Backup" / "E-medix")))
         if not root.is_absolute():
             raise ValueError("BACKUP_ROOT must be an absolute server path")
         return root.resolve()
@@ -217,7 +217,7 @@ def _backup_files(target_drive, mode):
             code = None
             pattern = "All*.zip"
         else:
-            match = re.fullmatch(r"([0-9]{2}-[0-9]{2}-[0-9]{3,})[A-Z]", folder.name, re.IGNORECASE)
+            match = re.fullmatch(r"([0-9]{2}-[0-9]{2}-[0-9]{3,})(?:[A-Z]|SERVER)", folder.name, re.IGNORECASE)
             if not match:
                 continue
             code = match[1]

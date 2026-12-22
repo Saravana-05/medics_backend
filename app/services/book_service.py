@@ -170,6 +170,12 @@ def create_book(financial_year, company_name, short_code=None, start_date=None, 
     financial_year = financial_year.strip()
     company_name = company_name.strip()
     prefix = _year_prefix(financial_year)
+    today = date.today()
+    current_year = today.year - (today.month < 4)
+    if int(financial_year[:4]) < current_year or (
+        settings and settings.get("from_date") and date.fromisoformat(settings["from_date"]) < date(current_year, 4, 1)
+    ):
+        raise ValueError("A new book cannot be created for a previous financial period")
     if not company_name or len(company_name) > 50:
         raise ValueError("Business Name is required and must be 50 characters or fewer")
     if start_date is None:
@@ -188,6 +194,16 @@ def create_book(financial_year, company_name, short_code=None, start_date=None, 
         try:
             with closing(connect_existing(PROFILE_DB)) as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
+                normalized_name = " ".join(company_name.split()).casefold()
+                existing_years = [
+                    row["financial_year"] for row in connection.execute(
+                        "SELECT company_name, financial_year FROM books"
+                    ) if " ".join(row["company_name"].split()).casefold() == normalized_name
+                ]
+                if financial_year in existing_years:
+                    raise FileExistsError("This hospital already has a book for the selected financial period")
+                if any(year > financial_year for year in existing_years):
+                    raise ValueError("A new book cannot be created before this hospital's latest financial period")
                 if short_code and short_code.strip():
                     short_code = _normalize_company_code(short_code.strip())
                     _verify_company_code(connection, company_name, short_code)
