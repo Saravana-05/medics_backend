@@ -2,13 +2,16 @@
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+import ctypes
+from ctypes import wintypes
+import gc
 import logging
 import os
 import secrets
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Lock
-from time import monotonic
+from time import monotonic, sleep
 from typing import Literal
 from zipfile import BadZipFile, ZipFile
 
@@ -239,6 +242,47 @@ def scan_current(book_code: str, x_book_code: str = Header(default="")):
     return {"drives": drives, "records": sorted(records, key=lambda row: row["mtime"], reverse=True), "errors": errors}
 
 
+def check_replace_access(path):
+    """Windows replacement needs delete access even when SQL write probes succeed."""
+    if os.name != "nt":
+        return
+    gc.collect()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel.CreateFileW
+    create_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+    handle = create_file(str(path), 0x00010000, 0x00000007, None, 3, 0, None)
+    if handle == ctypes.c_void_p(-1).value:
+        error = ctypes.get_last_error()
+        raise PermissionError(
+            f"Windows cannot replace {path.name} (error {error}). "
+            "Close any program holding the database open and check folder write permissions, then click Refresh."
+        )
+    close_handle(handle)
+
+
+def replace_restore_file(source, destination):
+    deadline = monotonic() + 2
+    while True:
+        try:
+            gc.collect()
+            os.replace(source, destination)
+            return
+        except OSError as error:
+            if os.name != "nt" or getattr(error, "winerror", None) not in (5, 32, 33):
+                raise
+            if monotonic() >= deadline:
+                raise PermissionError(
+                    f"Windows cannot replace {destination.name}. "
+                    "Close any program holding the database open and check folder write permissions, then click Refresh."
+                ) from error
+            sleep(0.1)
+
+
 @router.get("/status", dependencies=guard)
 def restore_status(book_code: str | None = None, x_book_code: str = Header(default="")):
     if book_code is not None:
@@ -251,6 +295,9 @@ def restore_status(book_code: str | None = None, x_book_code: str = Header(defau
                 with closing(books.connect_existing(books.PROFILE_DB, "ro")) as registry:
                     target = books.company_path(books.get_book(registry, book_code))
             files._check_db_ready(target)
+            if book_code:
+                archive._prepare_database_replacement(target)
+                check_replace_access(target)
         except (OSError, ValueError, DatabaseError) as error:
             return {"ready": False, "status_text": "File Open & Not Ready", "message": str(error)}
     return {"ready": True, "status_text": "File Closed & Ready", "message": "Software and Data Status verified."}
@@ -428,21 +475,23 @@ def replace_current(request):
             # The replacement check truncates WAL and rejects any remaining sidecars.
             # Keeping those files intact avoids disturbing an external live reader.
             archive._prepare_database_replacement(live)
+            check_replace_access(live)
             rollback = live.with_name(live.name + ".restore_bak")
             if rollback.exists():
                 raise FileExistsError("A previous restore rollback copy already exists.")
             staged_copy = stage / rollback.name
             books.snapshot_database(live, staged_copy)
             archive._prepare_database_replacement(live)
+            check_replace_access(live)
             staged_copy.rename(rollback)
             replaced = False
             try:
-                os.replace(candidate, live)
+                replace_restore_file(candidate, live)
                 replaced = True
                 valid_database(live, code)
             except BaseException:
                 if replaced:
-                    os.replace(rollback, live)
+                    replace_restore_file(rollback, live)
                 else:
                     rollback.unlink()
                 raise

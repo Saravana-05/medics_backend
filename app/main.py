@@ -13,6 +13,7 @@ from app.services import file_management
 from app.routers import op_appointments, personnel_router
 from app.routers.clinical_workspace import router as clinical_workspace_router
 from app.routers.restore import router as restore_router
+from app.routers.day_closure import router as day_closure_router
 from app.core.config import BUNDLE_DIR, FRONTEND_ORIGIN
 from app.services.book_archive import (
     OverwriteRequired, clear_inspected_archives, inspect_uploaded_backup, list_backups,
@@ -39,6 +40,7 @@ app.include_router(personnel_router)
 app.include_router(clinical_workspace_router)
 app.include_router(op_appointments.router)
 app.include_router(restore_router)
+app.include_router(day_closure_router)
 frontend_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
 if FRONTEND_ORIGIN:
     frontend_origins.append(FRONTEND_ORIGIN)
