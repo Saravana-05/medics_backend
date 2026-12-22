@@ -41,13 +41,14 @@ app.include_router(clinical_workspace_router)
 app.include_router(op_appointments.router)
 app.include_router(restore_router)
 app.include_router(day_closure_router)
-frontend_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+frontend_origins = ["http://localhost:5173", "http://127.0.0.1:5173", "https://medix.skiode.com", "https://www.medix.skiode.com"]
 if FRONTEND_ORIGIN:
     frontend_origins.append(FRONTEND_ORIGIN)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=frontend_origins,
+    allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )

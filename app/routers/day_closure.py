@@ -82,6 +82,9 @@ def state(book, db):
         "free_dayclose": truth(row["free_dayclose"]) or truth(settings.get("free_dayclose")),
         "transacted": has_transactions(db, current), "operation": operation,
         "previous_allowed": shift > 1 or current > begin,
+        # START: DAY_CLOSURE_SETTINGS_REMOVABLE
+        **({"transacted": True} if settings.get("day_closure_test_transaction_date") == current.isoformat() else {}),
+        # END: DAY_CLOSURE_SETTINGS_REMOVABLE
     }
 
 
@@ -158,3 +161,49 @@ def close_period(request: ClosureRequest, x_book_code: str = Header(default=""),
     active_code(request.book_code, x_book_code)
     return call(advance, request, x_restore_token)
 
+
+
+# START: DAY_CLOSURE_SETTINGS_REMOVABLE
+class ClosureSettingsRequest(BaseModel):
+    book_code: str
+    shifts_defined: int
+    current_date: date
+    current_shift: int
+    transacted: bool
+    free_dayclose: bool
+
+
+def update_closure_settings(request, token):
+    with books._active_lock, books.company_connection(request.book_code, write=True) as (book, db):
+        db.execute("BEGIN IMMEDIATE")
+        before = state(book, db)
+        if not before["free_dayclose"]:
+            authorized(token)
+        begin, end = year_bounds(book["financial_year"])
+        if not 2000 <= request.current_date.year <= 2099 or not begin <= request.current_date <= end:
+            raise HTTPException(400, "Current Date must be within the active financial year (2000–2099).")
+        if not 1 <= request.current_shift <= request.shifts_defined <= 5:
+            raise HTTPException(400, "Invalid shift settings.")
+        settings = book_settings(db)
+        settings.update(number_of_shifts=request.shifts_defined, free_dayclose=request.free_dayclose)
+        if request.transacted:
+            settings["day_closure_test_transaction_date"] = request.current_date.isoformat()
+        else:
+            settings.pop("day_closure_test_transaction_date", None)
+        db.execute("CREATE TABLE IF NOT EXISTS book_settings (id INTEGER PRIMARY KEY, settings TEXT NOT NULL)")
+        db.execute("INSERT INTO book_settings (id, settings) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET settings=excluded.settings",
+                   (json.dumps(settings),))
+        db.execute("UPDATE company_info SET current_date=?, current_shift=?, free_dayclose=? WHERE book_code=?",
+                   (request.current_date.isoformat(), request.current_shift, int(request.free_dayclose), request.book_code))
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(company_info)")}
+        if "shifts_defined" in columns:
+            db.execute("UPDATE company_info SET shifts_defined=? WHERE book_code=?", (request.shifts_defined, request.book_code))
+        return state(book, db)
+
+
+@router.put("/settings")
+def closure_settings(request: ClosureSettingsRequest, x_book_code: str = Header(default=""),
+                     x_restore_token: str = Header(default="")):
+    active_code(request.book_code, x_book_code)
+    return call(update_closure_settings, request, x_restore_token)
+# END: DAY_CLOSURE_SETTINGS_REMOVABLE
