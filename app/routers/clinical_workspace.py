@@ -7,6 +7,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
+from app.services.credential_fields import add_username_columns, projection, schema_fields
 from app.services.book_service import company_connection, connect_existing
 from app.core.config import TEMPLATE_DB
 
@@ -283,6 +284,7 @@ def initialize_credentials(db):
     # A reserved draft key records initialization per book, including empty sections.
     marker = ("__emedix_credentials__", "template_initialized")
     db.execute("BEGIN IMMEDIATE")
+    add_username_columns(db)
     if db.execute(
         "SELECT 1 FROM Business_Credentials_Draft WHERE browser_id=? AND kind=?", marker
     ).fetchone():
@@ -297,7 +299,7 @@ def initialize_credentials(db):
             for name in tables:
                 source_columns = {row["name"] for row in template.execute(f'PRAGMA table_info("{name}")')}
                 columns = [row["name"] for row in db.execute(f'PRAGMA table_info("{name}")')
-                           if row["name"] in source_columns]
+                           if row["name"] in source_columns and row["name"] in schema_fields()[name]]
                 if not columns:
                     continue
                 fields = ", ".join(f'"{column}"' for column in columns)
@@ -335,7 +337,7 @@ def demo_credentials(section: str, book_code: BookCode = None):
         raise HTTPException(404, "Demo section unavailable")
     with credentials_db(book_code) as db:
         tables = {
-            name: [dict(row) for row in db.execute(f'SELECT * FROM "{name}"')]
+            name: [dict(row) for row in db.execute(f'SELECT {projection(name)} FROM "{name}"')]
             for name in _DEMO_CREDENTIALS[section]
         }
         if section == "legal" and not tables["Firm_Profile"]:
@@ -367,7 +369,7 @@ def save_demo_credentials(section: str, payload: dict, book_code: BookCode = Non
         db.execute("BEGIN IMMEDIATE")
         for table, records in tables.items():
             schema = db.execute(f'PRAGMA table_info("{table}")').fetchall()
-            allowed = {row["name"] for row in schema}
+            allowed = set(schema_fields()[table])
             keys = [row["name"] for row in schema if row["pk"]]
             for record in records:
                 if not isinstance(record, dict) or set(record) - allowed or not all(key in record for key in keys):

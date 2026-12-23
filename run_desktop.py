@@ -14,7 +14,6 @@ from urllib.request import urlopen
 
 
 def run():
-    os.environ["EMEDIX_DESKTOP"] = "1"
     from app.core.config import BACKEND_DIR, BASE_DIR, BUNDLE_DIR, PROFILE_DB, DATA_DIR
 
     # Resolve current-directory consumers such as pydantic-settings just as in dev.
