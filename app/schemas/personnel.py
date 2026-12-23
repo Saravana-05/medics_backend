@@ -79,7 +79,7 @@ class StaffProfileFields(WorkAssignmentOptions):
     country: str | None = Field(default=None, max_length=60)
     phone1: str | None = Field(default=None, max_length=25)
     phone2: str | None = Field(default=None, max_length=25)
-    email: str | None = Field(default=None, max_length=254)
+    username: str | None = Field(default=None, max_length=254)
     latitude: Coordinate = None
     longitude: Coordinate = None
     gender: str | None = Field(default=None, max_length=25)

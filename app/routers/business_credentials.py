@@ -2,7 +2,6 @@ import hashlib
 import json
 import sqlite3
 from contextlib import closing, contextmanager
-from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
@@ -11,11 +10,11 @@ from pydantic import BaseModel, Field, JsonValue
 
 from app.config import settings
 from app.core.config import TEMPLATE_DB
+from app.services.credential_fields import SCHEMA, projection, schema_fields
 from app.services.book_service import connect_existing
 
 router = APIRouter(prefix="/api/v1/business-credentials", tags=["Business Credentials"])
 DATABASE = settings.emedix_business_credentials_db or TEMPLATE_DB
-SCHEMA = Path(__file__).resolve().parents[1] / "services" / "credentials_schema.sql"
 SECTIONS = {
     "legal": {"Firm_Profile": ("Firm_ID", "Firm_History_ID"), "Legal_Persons": ("Legal_Person_ID",)},
     "print-entities": {"Print_Entity": ("Print_Entity_ID",)},
@@ -23,10 +22,10 @@ SECTIONS = {
     "registrations": {"Reg_And_License": ("Reg_ID",), "Renewals": ("Reg_ID", "History_ID")},
 }
 EXTRA_COLUMNS = {
-    "Firm_Profile": ("Firm_Logo_Data", "Legal_Document_Data"),
-    "Legal_Persons": ("Legal_Person_Document_Data",),
+    "Firm_Profile": ("Primary_Username", "Firm_Logo_Data", "Legal_Document_Data"),
+    "Legal_Persons": ("Legal_Person_Username", "Legal_Person_Document_Data"),
     "Print_Entity": ("Bank_Qr_Data",),
-    "Reg_And_License": ("Name", "Current_Reg_Doc_Data"),
+    "Reg_And_License": ("Authority_Username", "Name", "Current_Reg_Doc_Data"),
     "Renewals": ("Prev_Reg_Doc_Data",),
 }
 
@@ -98,13 +97,13 @@ def snapshot(db, tables):
     rows = {}
     for table, keys in tables.items():
         order = ", ".join(f'"{key}"' for key in keys)
-        rows[table] = [dict(row) for row in db.execute(f'SELECT * FROM "{table}" ORDER BY {order}')]
+        rows[table] = [dict(row) for row in db.execute(f'SELECT {projection(table)} FROM "{table}" ORDER BY {order}')]
     revision = hashlib.sha256(json.dumps(rows, sort_keys=True, default=str).encode()).hexdigest()
     return {"revision": revision, "tables": rows}
 
 
 def write_rows(db, table, keys, records):
-    allowed = columns(db, table)
+    allowed = set(schema_fields()[table])
     seen = set()
     for row in records:
         key = tuple(row.get(field) for field in keys)
