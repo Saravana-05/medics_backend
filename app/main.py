@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from app.core.local_libsql import DatabaseError, IntegrityError
+from datetime import date
 from typing import Literal
 from zipfile import BadZipFile
 
@@ -13,7 +14,7 @@ from app.routers import auth
 
 from app.routers import op_appointments, personnel_router
 from app.routers.clinical_workspace import router as clinical_workspace_router
-from app.routers.restore import router as restore_router
+from app.routers.restore import authorized, router as restore_router
 from app.routers.day_closure import router as day_closure_router
 from app.core.config import BUNDLE_DIR, FRONTEND_ORIGIN
 from app.services.book_archive import (
@@ -22,6 +23,10 @@ from app.services.book_archive import (
 )
 from app.services.book_service import (
     close_book, create_book, delete_book, ensure_profile_schema, get_active_book, list_books, open_book, resolve_active_code,
+    book_edit_details, modify_book,
+    # START: MODIFY_BOOK_SETTINGS_REMOVABLE
+    set_modify_book_transaction,
+    # END: MODIFY_BOOK_SETTINGS_REMOVABLE
 )
 
 
@@ -164,7 +169,8 @@ def open_company_book(book_code: str, x_book_code: str | None = Header(default=N
 
 
 @app.delete("/api/v1/books/{book_code}", status_code=204, response_class=Response)
-def delete_company_book(book_code: str, x_book_code: str | None = Header(default=None)):
+def delete_company_book(book_code: str, x_book_code: str | None = Header(default=None), x_restore_token: str = Header(default="")):
+    authorized(x_restore_token)
     archive_response(require_active_book, book_code, x_book_code)
     try:
         delete_book(book_code, hard_delete=True)
@@ -173,6 +179,39 @@ def delete_company_book(book_code: str, x_book_code: str | None = Header(default
     except (OSError, ValueError, DatabaseError) as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return Response(status_code=204)
+
+class BookModifyRequest(BaseModel):
+    company_name: str = Field(max_length=50)
+    start_date: date
+
+
+@app.get("/api/v1/books/{book_code}/edit")
+def edit_book_details(book_code: str, x_book_code: str = Header(default="")):
+    archive_response(require_active_book, book_code, x_book_code)
+    return archive_response(book_edit_details, book_code)
+
+
+@app.put("/api/v1/books/{book_code}/edit")
+def save_book_details(book_code: str, request: BookModifyRequest, x_book_code: str = Header(default=""),
+                      x_restore_token: str = Header(default="")):
+    authorized(x_restore_token)
+    archive_response(require_active_book, book_code, x_book_code)
+    return archive_response(modify_book, book_code, request.company_name, request.start_date.isoformat())
+
+
+# START: MODIFY_BOOK_SETTINGS_REMOVABLE
+class ModifyBookSettingsRequest(BaseModel):
+    transacted: bool
+
+
+@app.put("/api/v1/books/{book_code}/edit/settings")
+def modify_book_settings(book_code: str, request: ModifyBookSettingsRequest, x_book_code: str = Header(default=""),
+                         x_restore_token: str = Header(default="")):
+    authorized(x_restore_token)
+    archive_response(require_active_book, book_code, x_book_code)
+    return archive_response(set_modify_book_transaction, book_code, request.transacted)
+# END: MODIFY_BOOK_SETTINGS_REMOVABLE
+
 
 class BackupDrive(BaseModel):
     target_drive: str | None = None

@@ -411,3 +411,82 @@ def safe_delete_record(db_path, table_name, record_id):
             return bool(result.rowcount)
         except IntegrityError as error:
             raise ValueError("Cannot delete: record is referenced by other data") from error
+
+def book_edit_details(book_code):
+    with company_connection(book_code) as (book, db):
+        return _book_edit_details(book, db)
+
+
+def _book_edit_details(book, db):
+    row = db.execute("SELECT * FROM company_info WHERE book_code=?", (book["book_code"],)).fetchone()
+    tables = {item[0] for item in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    settings = {}
+    if "book_settings" in tables:
+        setting = db.execute("SELECT settings FROM book_settings WHERE id=1").fetchone()
+        settings = json.loads(setting[0]) if setting else {}
+    year = int(book["financial_year"][:4])
+    transacted = any(db.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone() is not None
+                     for table in ("op_appointment_bookings", "op_preliminary_checkups", "emedix_desk_patients", "appointment")
+                     if table in tables)
+    # START: MODIFY_BOOK_SETTINGS_REMOVABLE
+    transacted = transacted or bool(settings.get("modify_book_test_transaction"))
+    # END: MODIFY_BOOK_SETTINGS_REMOVABLE
+    return {"book_code": book["book_code"], "company_name": book["company_name"],
+            "financial_year": book["financial_year"], "from_date": f"{year}-04-01",
+            "to_date": f"{year + 1}-03-31", "start_date": row.get("start_date") or settings.get("start_date") or f"{year}-04-01",
+            "transacted": transacted}
+
+
+def modify_book(book_code, company_name, start_date):
+    company_name = company_name.strip()
+    if not company_name or len(company_name) > 50:
+        raise ValueError("Business Name is required and must be 50 characters or fewer")
+    with _active_lock:
+        with closing(connect_existing(PROFILE_DB)) as registry, registry:
+            registry.execute("BEGIN IMMEDIATE")
+            with company_connection(book_code, write=True) as (book, db):
+                db.execute("BEGIN IMMEDIATE")
+                before = _book_edit_details(book, db)
+                if not before["from_date"] <= start_date <= before["to_date"]:
+                    raise ValueError("Start Date must be within the financial year")
+                if before["transacted"] and start_date != before["start_date"]:
+                    raise ValueError("Start Date cannot be changed when transactions exist")
+                normalized = " ".join(company_name.split()).casefold()
+                if normalized != " ".join(book["company_name"].split()).casefold():
+                    for other in registry.execute("SELECT company_name, book_code FROM books"):
+                        if other["book_code"] != book_code and " ".join(other["company_name"].split()).casefold() == normalized:
+                            raise FileExistsError("This hospital already has a book with the selected Business Name")
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(company_info)")}
+                if "start_date" not in columns:
+                    db.execute("ALTER TABLE company_info ADD COLUMN start_date TEXT")
+                db.execute("UPDATE company_info SET company_name=?, start_date=? WHERE book_code=?",
+                           (company_name, start_date, book_code))
+                if "current_date" in columns and start_date != before["start_date"]:
+                    db.execute("UPDATE company_info SET current_date=? WHERE book_code=? AND current_date=?",
+                               (start_date, book_code, before["start_date"]))
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='book_settings'").fetchone():
+                    row = db.execute("SELECT settings FROM book_settings WHERE id=1").fetchone()
+                    if row:
+                        settings = json.loads(row[0])
+                        settings["start_date"] = start_date
+                        db.execute("UPDATE book_settings SET settings=? WHERE id=1", (json.dumps(settings),))
+                registry.execute("UPDATE books SET company_name=? WHERE book_code=?", (company_name, book_code))
+        sync_profile_mirror()
+    return book_edit_details(book_code)
+
+
+# START: MODIFY_BOOK_SETTINGS_REMOVABLE
+def set_modify_book_transaction(book_code, transacted):
+    with _active_lock, company_connection(book_code, write=True) as (book, db):
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS book_settings (id INTEGER PRIMARY KEY, settings TEXT NOT NULL)")
+        row = db.execute("SELECT settings FROM book_settings WHERE id=1").fetchone()
+        settings = json.loads(row[0]) if row else {}
+        if transacted:
+            settings["modify_book_test_transaction"] = True
+        else:
+            settings.pop("modify_book_test_transaction", None)
+        db.execute("INSERT INTO book_settings (id, settings) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET settings=excluded.settings",
+                   (json.dumps(settings),))
+        return _book_edit_details(book, db)
+# END: MODIFY_BOOK_SETTINGS_REMOVABLE
