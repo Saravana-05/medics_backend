@@ -20,7 +20,7 @@ def run():
     os.chdir(BACKEND_DIR if BACKEND_DIR.is_dir() else BASE_DIR)
     os.environ.setdefault("PYWEBVIEW_LOG", "warning")
     import uvicorn
-    import webview
+    import webview  # type: ignore[import-not-found]
     from app.main import app
 
     if not (BUNDLE_DIR / "ui" / "index.html").is_file():
