@@ -9,8 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from app.services import client_auth, file_management
-from app.routers import auth
+from app.services import file_management
 
 from app.routers import op_appointments, personnel_router
 from app.routers.clinical_workspace import router as clinical_workspace_router
@@ -32,7 +31,6 @@ from app.services.book_service import (
 
 @asynccontextmanager
 async def lifespan(app):
-    client_auth.initialize()
     ensure_profile_schema()
     file_management.initialize()
     try:
@@ -43,7 +41,6 @@ async def lifespan(app):
 
 
 app = FastAPI(title="E-Medix Backend", lifespan=lifespan)
-app.include_router(auth.router)
 app.include_router(personnel_router)
 app.include_router(clinical_workspace_router)
 app.include_router(op_appointments.router)
