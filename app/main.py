@@ -79,7 +79,10 @@ class SuperPasswordRequest(BaseModel):
 
 @app.post("/api/v1/books/validate-super-password")
 def validate_super_password(request: SuperPasswordRequest):
-    return {"valid": file_management.password_valid(request.password)}
+    try:
+        return {"valid": file_management.password_valid(request.password)}
+    except FileNotFoundError as error:
+        raise HTTPException(503, "Profile database unavailable. Check the database connection.") from error
 
 
 @app.get("/api/v1/books/last-opened")
