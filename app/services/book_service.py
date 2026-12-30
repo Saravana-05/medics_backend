@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import json
 import re
 import shutil
+from app.services.financial_period import normalize_period, period_record
 from app.core.local_libsql import DatabaseError, IntegrityError
 from threading import Condition, RLock
 from uuid import uuid4
@@ -83,16 +84,12 @@ def _normalize_company_code(short_code):
 
 
 def _year_prefix(financial_year):
-    if not re.fullmatch(r"[0-9]{4}-[0-9]{4}", financial_year):
-        raise ValueError("Financial year must be in YYYY-YYYY format")
-    start_year, end_year = financial_year.split("-")
-    if not int(start_year) or int(end_year) != int(start_year) + 1:
-        raise ValueError("Enter consecutive years for the financial year")
-    return f"{start_year[-2:]}-{end_year[-2:]}"
+    label = normalize_period(financial_year)
+    return f"{label[2:4]}-{label[-2:]}"
 
 
 def generate_book_code(financial_year, short_code=None, *, connection=None):
-    financial_year = financial_year.strip()
+    financial_year = normalize_period(financial_year)
     prefix = _year_prefix(financial_year)
     if short_code is not None:
         return f"{prefix}-{_normalize_company_code(short_code.strip())}"
@@ -106,7 +103,7 @@ def generate_book_code(financial_year, short_code=None, *, connection=None):
         code, year = book["book_code"], book["financial_year"]
         registered.add(code)
         reserved_codes.update(_registered_company_codes(book))
-        if year == financial_year and BOOK_CODE.fullmatch(code):
+        if normalize_period(year) == financial_year and BOOK_CODE.fullmatch(code):
             highest = max(highest, int(code.rsplit("-", 1)[1]))
     number = highest + 1
     while True:
@@ -167,7 +164,7 @@ def create_book_schema(database_path):
 
 
 def create_book(financial_year, company_name, short_code=None, start_date=None, *, settings=None):
-    financial_year = financial_year.strip()
+    financial_year = normalize_period(financial_year)
     company_name = company_name.strip()
     prefix = _year_prefix(financial_year)
     today = date.today()
@@ -196,7 +193,7 @@ def create_book(financial_year, company_name, short_code=None, start_date=None, 
                 connection.execute("BEGIN IMMEDIATE")
                 normalized_name = " ".join(company_name.split()).casefold()
                 existing_years = [
-                    row["financial_year"] for row in connection.execute(
+                    normalize_period(row["financial_year"]) for row in connection.execute(
                         "SELECT company_name, financial_year FROM books"
                     ) if " ".join(row["company_name"].split()).casefold() == normalized_name
                 ]
@@ -252,7 +249,7 @@ def list_books(include_deleted=False):
         condition = "" if include_deleted else "WHERE is_deleted = 0"
         if condition and "is_hidden" in columns:
             condition += " AND is_hidden = 0"
-        return [dict(row) for row in connection.execute(
+        return [period_record(row) for row in connection.execute(
             f"SELECT {BOOK_COLUMNS} FROM books {condition} ORDER BY created_at DESC, id DESC"
         )]
 
@@ -263,7 +260,7 @@ def get_book(connection, book_code):
     ).fetchone()
     if book is None:
         raise LookupError("Book is unavailable")
-    return dict(book)
+    return period_record(book)
 
 
 def company_path(book):
@@ -459,8 +456,8 @@ def modify_book(book_code, company_name, start_date):
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(company_info)")}
                 if "start_date" not in columns:
                     db.execute("ALTER TABLE company_info ADD COLUMN start_date TEXT")
-                db.execute("UPDATE company_info SET company_name=?, start_date=? WHERE book_code=?",
-                           (company_name, start_date, book_code))
+                db.execute("UPDATE company_info SET company_name=?, start_date=?, financial_year=? WHERE book_code=?",
+                           (company_name, start_date, book["financial_year"], book_code))
                 if "current_date" in columns and start_date != before["start_date"]:
                     db.execute("UPDATE company_info SET current_date=? WHERE book_code=? AND current_date=?",
                                (start_date, book_code, before["start_date"]))
@@ -470,7 +467,8 @@ def modify_book(book_code, company_name, start_date):
                         settings = json.loads(row[0])
                         settings["start_date"] = start_date
                         db.execute("UPDATE book_settings SET settings=? WHERE id=1", (json.dumps(settings),))
-                registry.execute("UPDATE books SET company_name=? WHERE book_code=?", (company_name, book_code))
+                registry.execute("UPDATE books SET company_name=?, financial_year=? WHERE book_code=?",
+                                 (company_name, book["financial_year"], book_code))
         sync_profile_mirror()
     return book_edit_details(book_code)
 

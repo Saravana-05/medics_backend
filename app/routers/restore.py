@@ -18,6 +18,7 @@ from zipfile import BadZipFile, ZipFile
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
+from app.services.financial_period import normalize_period, period_record
 from app.core.local_libsql import DatabaseError
 from app.services import book_archive as archive, book_service as books, file_management as files
 
@@ -101,7 +102,7 @@ def backup_stamp(path, expected=None):
 
 
 def period(row):
-    return " ".join(row["company_name"].split()).casefold(), row["financial_year"]
+    return " ".join(row["company_name"].split()).casefold(), normalize_period(row["financial_year"])
 
 
 def exists(registry, row):
@@ -130,7 +131,7 @@ def profile_rows(source, stage):
     with closing(books.connect_existing(profile, "ro")) as db:
         if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise ValueError("Backup Profile.db failed verification.")
-        return [dict(row) for row in db.execute("SELECT * FROM books")]
+        return [period_record(row) for row in db.execute("SELECT * FROM books")]
 
 
 def inspect_archive(path, mode, required_code=None):
@@ -413,6 +414,7 @@ def create_from_backup(request):
         if period(metadata) != period(selection):
             raise ValueError("The archive does not match the selected business and period.")
         same_file(path, stamp)
+        archive.normalize_staged_book(database, metadata)
         target = books.DATA_DIR / code
         destination = target / database.name
         published = committed = False
@@ -471,6 +473,7 @@ def replace_current(request):
             if period(valid_database(candidate, code)) != period(book):
                 raise ValueError("Backup belongs to a different business or financial year.")
             same_file(path, stamp)
+            archive.normalize_staged_book(candidate, book)
             files._check_db_ready(live)
             # The replacement check truncates WAL and rejects any remaining sidecars.
             # Keeping those files intact avoids disturbing an external live reader.

@@ -6,6 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
+from app.services.financial_period import normalize_period
 from app.routers.restore import authorized, call, active_code
 from app.services import book_service as books
 
@@ -129,7 +130,7 @@ def advance(request, token):
             # Financial years are separate books. Use the matching next-year book
             # or create it through the existing book workflow.
             next_date = current + timedelta(days=1)
-            next_year = f"{next_date.year}-{next_date.year + 1}"
+            next_year = normalize_period(f"{next_date.year}-{next_date.year + 1}")
             normalized = " ".join(book["company_name"].split()).casefold()
             target = next((row for row in books.list_books()
                            if row["financial_year"] == next_year and

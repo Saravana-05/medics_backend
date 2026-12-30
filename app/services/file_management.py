@@ -11,6 +11,7 @@ from hmac import compare_digest
 from pathlib import Path, PureWindowsPath
 from time import monotonic, sleep
 
+from app.services.financial_period import history_label, normalize_period
 from app.core.local_libsql import DatabaseError
 from app.services import book_archive as archive
 from app.services import book_service as books
@@ -156,7 +157,7 @@ def book_settings(financial_year, from_date, to_date, start_date):
         first = parse_date(from_date)
         financial_year = f"{first.year:04d}-{first.year + 1:04d}"
     else:
-        books._year_prefix(financial_year or "")
+        financial_year = normalize_period(financial_year)
         first = date(int(financial_year[:4]), 4, 1)
     try:
         anniversary = first.replace(year=first.year + 1)
@@ -168,7 +169,7 @@ def book_settings(financial_year, from_date, to_date, start_date):
         raise ValueError("To Date must end the one-year financial period")
     if not first <= start <= last:
         raise ValueError("Start Date must be within the financial period")
-    return financial_year, first.isoformat(), last.isoformat(), start.isoformat()
+    return normalize_period(financial_year), first.isoformat(), last.isoformat(), start.isoformat()
 
 
 def _normalize_drive_letter(value):
@@ -266,7 +267,7 @@ def _all_books_manifest(db):
         {
             "book_code": row["book_code"],
             "business_name": row["company_name"],
-            "financial_period": row["financial_year"],
+            "financial_period": normalize_period(row["financial_year"]),
         }
         for row in rows
     ]
@@ -389,7 +390,7 @@ def _format_history_row(row):
         "backup_scope": backup_scope,
         "book_code": item.get("book_code") or "",
         "business_name": business_name,
-        "financial_period": item.get("financial_period") or "",
+        "financial_period": history_label(item.get("financial_period")),
         "drive": drive,
         "destination_path": item.get("destination_path") or "",
         "file_name": item.get("file_name") or "",
@@ -459,7 +460,7 @@ def _record_backup_history(
             "backup_scope": backup_scope,
             "book_code": book_code,
             "business_name": business_name,
-            "financial_period": financial_period,
+            "financial_period": history_label(financial_period),
             "drive": drive,
             "destination_path": norm_dest,
             "file_name": file_name,

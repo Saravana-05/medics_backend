@@ -11,6 +11,7 @@ from time import monotonic
 from uuid import uuid4
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
+from app.services.financial_period import period_record
 from app.core.config import BASE_DIR, DATA_DIR, IS_FROZEN, PROFILE_DB, load_setting
 from app.services.book_service import (
     BOOK_CODE, _active_lock, company_path, connect_existing, ensure_profile_schema,
@@ -101,6 +102,13 @@ def _zip_members(archive, book_code):
     return database
 
 
+def normalize_staged_book(path, metadata):
+    # Only change the extracted copy, never the source archive.
+    with closing(connect_existing(path)) as db, db:
+        db.execute("UPDATE company_info SET financial_year = ? WHERE book_code = ? AND financial_year <> ?",
+                   (metadata["financial_year"], metadata["book_code"], metadata["financial_year"]))
+
+
 def _company_metadata(path, book_code, *, verify_integrity=True):
     with closing(connect_existing(path, "ro")) as connection:
         if verify_integrity and connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
@@ -110,7 +118,7 @@ def _company_metadata(path, book_code, *, verify_integrity=True):
         ).fetchall()
     if len(rows) != 1 or rows[0]["book_code"] != book_code:
         raise ValueError("Backup database does not match the selected book")
-    return dict(rows[0])
+    return period_record(rows[0])
 
 
 def _write_book(archive, source, code, staging, prefix=""):
@@ -248,7 +256,7 @@ def _archived_books(archive, mode, code=None):
                 "SELECT company_name, financial_year, short_code, book_code FROM books"
             ).fetchall()
         return [
-            dict(row) for row in rows
+            period_record(row) for row in rows
             if BOOK_CODE.fullmatch(row["book_code"])
             and f'Data/{row["book_code"]}/{row["book_code"]}.db' in members
         ]
@@ -390,6 +398,7 @@ def restore_book(book_code, target_drive=None):
                 member = _zip_members(archive, book_code)
                 restored = Path(archive.extract(member, temp))
             metadata = _company_metadata(restored, book_code)
+            normalize_staged_book(restored, metadata)
             for key in ("company_name", "financial_year", "short_code"):
                 if metadata[key] != book[key]:
                     raise ValueError("Backup belongs to a different company or financial year")
@@ -443,6 +452,11 @@ def restore_create_book(backup_zip_path, mode, book_code, confirm_overwrite=Fals
 
 
 def _restore_target(registry, book_code, metadata, confirm_overwrite):
+    name = " ".join(metadata["company_name"].split()).casefold()
+    for row in registry.execute("SELECT company_name, financial_year, book_code FROM books WHERE book_code <> ?", (book_code,)):
+        if (" ".join(row["company_name"].split()).casefold() == name
+                and period_record(row)["financial_year"] == metadata["financial_year"]):
+            raise ValueError("This business already has a different book for this financial period")
     existing = registry.execute(
         "SELECT company_name, database_path FROM books WHERE book_code = ?", (book_code,)
     ).fetchone()
@@ -490,6 +504,7 @@ def _restore_selected_book(supplied, mode, book_code, confirm_overwrite=False, *
         with ZipFile(supplied) as archive:
             restored = _extract_selected_book(archive, book_code, mode, stage)
         metadata = _company_metadata(restored, book_code)
+        normalize_staged_book(restored, metadata)
         wait_for_book_connections(book_code)
         published = False
         try:
