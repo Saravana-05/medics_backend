@@ -56,6 +56,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 
@@ -351,13 +352,19 @@ def copy_backup_file(request: BackupCopyRequest, x_book_code: str | None = Heade
 def download_backup(
     scope: Literal["current_book", "all_data"] = "current_book",
     book_code: str | None = None,
+    target_drive: str = "SERVER",
+    check_only: bool = False,
     x_book_code: str | None = Header(default=None),
 ):
     if scope == "current_book":
         if not book_code or not x_book_code:
             raise HTTPException(400, "Select the book before downloading")
         archive_response(require_active_book, book_code, x_book_code)
-    path = archive_response(file_management.server_backup_download, scope, book_code)
+    if check_only:
+        return {"available": archive_response(file_management.backup_download_available, scope, book_code, target_drive)}
+    path = archive_response(file_management.backup_download_path, scope, book_code, target_drive)
+    if not file_management.backup_zip_accessible(path):
+        raise HTTPException(404, "Backup ZIP file was not found. Create a backup first.")
     return FileResponse(path, filename=path.name, media_type="application/zip")
 
 

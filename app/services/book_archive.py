@@ -37,7 +37,7 @@ def source_drive():
 
 
 def backup_root(target_drive=None):
-    if server_backup_mode():
+    if target_drive == "SERVER" or server_backup_mode():
         if target_drive not in (None, "", "SERVER"):
             raise ValueError("Select Server Storage for online backups")
         root = Path(load_setting("BACKUP_ROOT", str(BASE_DIR.parent / "Backup" / "E-medix")))
@@ -59,7 +59,7 @@ def backup_root(target_drive=None):
 def archive_path(book_code, target_drive=None):
     if not BOOK_CODE.fullmatch(book_code):
         raise ValueError("Invalid book code")
-    label = book_code + source_drive()
+    label = book_code + ("SERVER" if target_drive == "SERVER" else source_drive())
     path = backup_root(target_drive) / label / f"{label}.zip"
     if path.resolve() != path:
         raise ValueError("Invalid backup location")
@@ -67,7 +67,7 @@ def archive_path(book_code, target_drive=None):
 
 
 def all_backup_path(target_drive=None):
-    drive = source_drive()
+    drive = "SERVER" if target_drive == "SERVER" else source_drive()
     path = backup_root(target_drive) / f"AllBack{drive}" / f"All{drive}.zip"
     if path.resolve() != path:
         raise ValueError("Invalid backup location")

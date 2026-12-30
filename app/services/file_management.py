@@ -4,9 +4,10 @@ from ctypes import wintypes
 import gc
 import json
 import os
+import re
 import subprocess
 from contextlib import closing
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from hmac import compare_digest
 from pathlib import Path, PureWindowsPath
 from time import monotonic, sleep
@@ -17,6 +18,7 @@ from app.services import book_service as books
 
 DRIVE_REMOVABLE = 2
 DRIVE_FIXED = 3
+DRIVE_REMOTE = 4
 SEM_FAILCRITICALERRORS = 0x0001
 
 _BACKUP_HISTORY_EXTRA_COLUMNS = (
@@ -24,6 +26,7 @@ _BACKUP_HISTORY_EXTRA_COLUMNS = (
     ("business_name", "TEXT NOT NULL DEFAULT ''"),
     ("financial_period", "TEXT NOT NULL DEFAULT ''"),
     ("backup_datetime", "TEXT NOT NULL DEFAULT ''"),
+    ("last_data_dt", "TEXT"),
     ("file_mtime", "REAL"),
     ("file_size", "INTEGER"),
     ("data_list_json", "TEXT"),
@@ -34,7 +37,7 @@ _schema_initialized = False
 
 
 def _ensure_backup_history_schema(db):
-    """Create or safely migrate backup_history without dropping existing records."""
+    """Create or migrate backup_history, retaining active records."""
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
     changed = False
     if "backup_history" not in tables:
@@ -50,9 +53,10 @@ def _ensure_backup_history_schema(db):
                 file_name TEXT NOT NULL,
                 backup_user TEXT NOT NULL DEFAULT 'Admin',
                 backup_datetime TEXT NOT NULL DEFAULT '',
+                last_data_dt TEXT,
                 file_mtime REAL,
                 file_size INTEGER,
-                status TEXT NOT NULL DEFAULT 'Unavailable',
+                status TEXT NOT NULL DEFAULT 'No Information',
                 data_list_json TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )"""
@@ -96,7 +100,9 @@ def _ensure_backup_history_schema(db):
         "WHERE created_at IS NULL OR created_at = ''"
     )
     changed = changed or bool(res.rowcount)
-    res = db.execute("UPDATE backup_history SET status = 'Unavailable' WHERE status = 'Missing'")
+    res = db.execute("DELETE FROM backup_history WHERE status = 'Overwritten'")
+    changed = changed or bool(res.rowcount)
+    res = db.execute("UPDATE backup_history SET status = 'No Information' WHERE status IN ('Missing', 'Unavailable')")
     changed = changed or bool(res.rowcount)
     return changed
 
@@ -145,30 +151,40 @@ def password_valid(password):
 
 
 def parse_date(value):
+    error_message = "Enter a valid calendar date with a four-digit year from 1900 to 9999."
     try:
-        return datetime.strptime(value, "%d/%m/%Y").date() if "/" in value else date.fromisoformat(value)
+        if re.fullmatch(r"[0-9]{2}/[0-9]{2}/[0-9]{4}", value):
+            parsed = datetime.strptime(value, "%d/%m/%Y").date()
+        elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            parsed = date.fromisoformat(value)
+        else:
+            raise ValueError
+        if parsed.year < 1900:
+            raise ValueError
+        return parsed
     except ValueError as error:
-        raise ValueError("Enter a valid date in DD/MM/YYYY or YYYY-MM-DD format") from error
+        raise ValueError(error_message) from error
 
 
 def book_settings(financial_year, from_date, to_date, start_date):
-    if from_date:
+    if from_date is not None:
         first = parse_date(from_date)
-        financial_year = f"{first.year:04d}-{first.year + 1:04d}"
     else:
         books._year_prefix(financial_year or "")
-        first = date(int(financial_year[:4]), 4, 1)
-    try:
-        anniversary = first.replace(year=first.year + 1)
-    except ValueError:
-        anniversary = date(first.year + 1, 3, 1)
-    last = anniversary - timedelta(days=1)
-    start = parse_date(start_date) if start_date else first
-    if to_date and parse_date(to_date) != last:
-        raise ValueError("To Date must end the one-year financial period")
+        first = parse_date(f"{financial_year[:4]}-04-01")
+    end_year = first.year + (first.month >= 4)
+    if end_year > 9999:
+        raise ValueError("The financial period must end by 31 March 9999.")
+    last = date(end_year, 3, 31)
+    year = f"{end_year - 1:04d}-{end_year:04d}"
+    if financial_year is not None and financial_year != year:
+        raise ValueError("Financial year must match the From Date.")
+    start = parse_date(start_date) if start_date is not None else first
+    if to_date is not None and parse_date(to_date) != last:
+        raise ValueError(f"To Date must be 31/03/{end_year}.")
     if not first <= start <= last:
         raise ValueError("Start Date must be within the financial period")
-    return financial_year, first.isoformat(), last.isoformat(), start.isoformat()
+    return year, first.isoformat(), last.isoformat(), start.isoformat()
 
 
 def _normalize_drive_letter(value):
@@ -181,12 +197,12 @@ def _normalize_drive_letter(value):
 def list_mounted_drives():
     """Detect mounted Windows fixed and removable drives using Win32 APIs."""
     src_drive = archive.source_drive()
-    drives = []
+    drives = [{
+        "letter": "SERVER", "drive": "Server", "root": str(archive.backup_root("SERVER")),
+        "label": "Server", "is_removable": False,
+    }]
     if archive.server_backup_mode():
-        return {"source_drive": src_drive, "drives": [
-            {"letter": "SERVER", "drive": "Server Storage", "root": str(archive.backup_root()),
-             "label": "Server Storage", "is_removable": False}
-        ]}
+        return {"source_drive": src_drive, "drives": drives}
     if os.name == "nt":
         kernel32 = ctypes.windll.kernel32
         kernel32.GetLogicalDriveStringsW.argtypes = (wintypes.DWORD, wintypes.LPWSTR)
@@ -217,14 +233,14 @@ def list_mounted_drives():
         try:
             for root in roots:
                 dtype = kernel32.GetDriveTypeW(root)
-                if dtype not in (DRIVE_FIXED, DRIVE_REMOVABLE):
+                if dtype not in (DRIVE_FIXED, DRIVE_REMOVABLE, DRIVE_REMOTE):
                     continue
                 vol_buf = ctypes.create_unicode_buffer(261)
                 fs_buf = ctypes.create_unicode_buffer(261)
                 vol_ok = kernel32.GetVolumeInformationW(
                     root, vol_buf, len(vol_buf), None, None, None, fs_buf, len(fs_buf)
                 )
-                if not vol_ok or not os.path.isdir(root):
+                if (not vol_ok and dtype != DRIVE_REMOTE) or not os.path.isdir(root):
                     continue
                 letter = root[0].upper()
                 drives.append(
@@ -232,7 +248,7 @@ def list_mounted_drives():
                         "letter": letter,
                         "drive": f"{letter}:",
                         "root": root,
-                        "drive_type": "removable" if dtype == DRIVE_REMOVABLE else "fixed",
+                        "drive_type": {DRIVE_REMOVABLE: "removable", DRIVE_REMOTE: "network"}.get(dtype, "fixed"),
                         "type_code": int(dtype),
                         "label": vol_buf.value.strip(),
                         "file_system": fs_buf.value.strip(),
@@ -246,7 +262,7 @@ def list_mounted_drives():
 
 
 def _require_mounted_drive(target_drive):
-    letter = "SERVER" if archive.server_backup_mode() and target_drive == "SERVER" else _normalize_drive_letter(target_drive)
+    letter = "SERVER" if target_drive == "SERVER" else _normalize_drive_letter(target_drive)
     mounted = {item["letter"]: item for item in list_mounted_drives()["drives"]}
     if letter not in mounted:
         raise FileNotFoundError(f"Drive {letter}: is unavailable or unplugged")
@@ -294,6 +310,13 @@ def _check_db_ready(db_path):
         gc.collect()
 
 
+def data_status(ready):
+    source = archive.source_drive()
+    location = "Server" if source == "SERVER" else f"{source}-Drive"
+    state = "Closed & Ready" if ready else "Open & Not Ready"
+    return {"ready": ready, "source_drive": source, "status_text": f"Installed {location} Data {state}"}
+
+
 def backup_status(scope="current_book", code=None):
     _ensure_ready_schema()
     if scope not in ("current_book", "all_data"):
@@ -338,9 +361,9 @@ def backup_status(scope="current_book", code=None):
                 _check_db_ready(path)
         ready = True
         message = (
-            "Software and Data Status verified. Active book database closed and ready for backup."
+            "Software Location & Data Status verified. Active book database closed and ready for backup."
             if scope == "current_book"
-            else f"Software and Data Status verified. Profile.db and {book_paths_count} book database(s) closed and ready for backup."
+            else f"Software Location & Data Status verified. Profile.db and {book_paths_count} book database(s) closed and ready for backup."
         )
     except (OSError, ValueError, RuntimeError, DatabaseError) as error:
         ready = False
@@ -354,9 +377,7 @@ def backup_status(scope="current_book", code=None):
 
     payload = {
         "scope": scope,
-        "ready": ready,
-        "status_text": "File Closed & Ready" if ready else "File Open & Not Ready",
-        "source_drive": archive.source_drive(),
+        **data_status(ready),
         "books_count": books_count,
         "periods_count": periods_count,
         "message": message,
@@ -375,9 +396,9 @@ def backup_status(scope="current_book", code=None):
 
 def _format_history_row(row):
     item = dict(row)
-    status = item.get("status") or "Unavailable"
-    if status == "Missing":
-        status = "Unavailable"
+    status = item.get("status")
+    if status not in ("Last & Live", "Overwritten"):
+        status = "No Information"
     backup_scope = item.get("backup_scope") or (
         "all_data" if "all" in (item.get("backup_type") or "").lower() else "current_book"
     )
@@ -396,6 +417,7 @@ def _format_history_row(row):
         "backup_user": item.get("backup_user") or "Admin",
         "backup_datetime": backup_datetime,
         "date_time": backup_datetime,
+        "last_data_dt": item.get("last_data_dt") or "",
         "file_mtime": item.get("file_mtime"),
         "file_size": item.get("file_size"),
         "status": status,
@@ -404,18 +426,45 @@ def _format_history_row(row):
     }
 
 
-def _query_history_rows(db, scope, code=None, *, limit=None):
-    limit_sql = f" LIMIT {int(limit)}" if limit is not None else ""
-    if scope == "all_data":
-        rows = db.execute(
-            f"SELECT * FROM backup_history WHERE backup_scope='all_data' ORDER BY id DESC{limit_sql}"
-        ).fetchall()
-    else:
-        rows = db.execute(
-            f"SELECT * FROM backup_history WHERE backup_scope='current_book' AND book_code=? ORDER BY id DESC{limit_sql}",
-            (code,),
-        ).fetchall()
-    return [_format_history_row(row) for row in rows]
+def _query_history_rows(db, scope, code=None):
+    query = "SELECT * FROM backup_history WHERE backup_scope=? AND status IS NOT 'Overwritten'"
+    params = [scope]
+    if scope == "current_book":
+        query += " AND book_code=?"
+        params.append(code)
+    rows = db.execute(query + " ORDER BY id DESC", tuple(params))
+    latest = {}
+    for row in rows:
+        item = _format_history_row(row)
+        drive = item["drive"] or PureWindowsPath(item["destination_path"]).drive[:1].upper()
+        if drive not in latest or (latest[drive]["status"] != "Last & Live" and item["status"] == "Last & Live"):
+            latest[drive] = item
+    return sorted(latest.values(), key=lambda item: item["id"], reverse=True)
+
+
+def backup_zip_accessible(path):
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as stream:
+            stream.read(1)
+        return True
+    except OSError:
+        return False
+
+
+def _check_history_files(rows):
+    mounted = {item["letter"] for item in list_mounted_drives()["drives"]}
+    updates = []
+    for row in rows:
+        folder = Path(row["destination_path"])
+        drive = row["drive"] or PureWindowsPath(str(folder)).drive[:1].upper()
+        available = drive in mounted and backup_zip_accessible(folder / row["file_name"])
+        status = "Last & Live" if available else "No Information"
+        if row["status"] != status:
+            updates.append((status, row["id"]))
+            row["status"] = status
+    return updates
 
 
 def history(scope="current_book", code=None):
@@ -423,7 +472,28 @@ def history(scope="current_book", code=None):
     if scope not in ("current_book", "all_data"):
         raise ValueError("Invalid backup scope")
     with closing(books.connect_existing(books.PROFILE_DB, "ro")) as db:
-        return _query_history_rows(db, scope, code, limit=10)
+        rows = _query_history_rows(db, scope, code)
+    _check_history_files(rows)
+    return rows
+
+
+def _last_data_date(book_codes):
+    latest = None
+    for code in book_codes:
+        with books.company_connection(code) as (_, db):
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(company_info)")}
+            if "current_date" not in columns:
+                continue
+            row = db.execute("SELECT company_info.current_date FROM company_info WHERE book_code=?", (code,)).fetchone()
+            if not row or not row["current_date"]:
+                continue
+            try:
+                working_date = parse_date(row["current_date"].strip())
+            except ValueError:
+                continue
+            if latest is None or working_date > latest:
+                latest = working_date
+    return latest.strftime("%d/%m/%Y") if latest else None
 
 
 def _record_backup_history(
@@ -437,6 +507,7 @@ def _record_backup_history(
     file_name,
     backup_user,
     backup_datetime,
+    last_data_dt,
     file_mtime,
     file_size,
     data_list_json=None,
@@ -446,14 +517,17 @@ def _record_backup_history(
     created_at = backup_datetime
     with closing(books.connect_existing(books.PROFILE_DB)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute(
-            "UPDATE backup_history SET status='Overwritten' "
-            "WHERE LOWER(backup_scope)=LOWER(?) "
-            "AND LOWER(RTRIM(destination_path, '\\/'))=LOWER(RTRIM(?, '\\/')) "
-            "AND LOWER(file_name)=LOWER(?) "
-            "AND status='Last & Live'",
-            (backup_scope, norm_dest, file_name),
-        )
+        db.execute("DELETE FROM backup_history WHERE status = 'Overwritten'")
+        location = "backup_scope=? AND UPPER(RTRIM(TRIM(drive), ':\\'))=?"
+        params = (backup_scope, drive)
+        if backup_scope == "current_book":
+            location += " AND book_code=?"
+            params += (book_code,)
+        previous = db.execute(
+            "SELECT * FROM backup_history WHERE " + location + " AND status='Last & Live' ORDER BY id DESC LIMIT 1",
+            params,
+        ).fetchone()
+        db.execute("DELETE FROM backup_history WHERE " + location, params)
         cols = {row["name"] for row in db.execute("PRAGMA table_info(backup_history)")}
         values = {
             "backup_scope": backup_scope,
@@ -465,6 +539,7 @@ def _record_backup_history(
             "file_name": file_name,
             "backup_user": backup_user,
             "backup_datetime": backup_datetime,
+            "last_data_dt": last_data_dt,
             "file_mtime": file_mtime,
             "file_size": file_size,
             "status": "Last & Live",
@@ -490,7 +565,10 @@ def _record_backup_history(
         )
         inserted = db.execute("SELECT * FROM backup_history WHERE id=?", (cursor.lastrowid,)).fetchone()
     books.sync_profile_mirror()
-    return _format_history_row(inserted)
+    overwritten = _format_history_row(previous) if previous is not None else None
+    if overwritten:
+        overwritten["status"] = "Overwritten"
+    return _format_history_row(inserted), overwritten
 
 
 def backup(code, drive, user):
@@ -500,12 +578,13 @@ def backup(code, drive, user):
         status = backup_status("current_book", code)
         if not status["ready"]:
             raise ValueError(status["message"])
+        last_data_dt = _last_data_date([code])
         result = archive.backup_book(code, mounted["letter"])
         final_zip = Path(result["backup_zip_path"])
         file_mtime = os.path.getmtime(final_zip)
         file_size = os.path.getsize(final_zip)
         now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
-        record = _record_backup_history(
+        record, overwritten = _record_backup_history(
             backup_scope="current_book",
             book_code=code,
             business_name=status["company_name"],
@@ -515,6 +594,7 @@ def backup(code, drive, user):
             file_name=final_zip.name,
             backup_user=(user or "").strip() or "Admin",
             backup_datetime=now_iso,
+            last_data_dt=last_data_dt,
             file_mtime=file_mtime,
             file_size=file_size,
             data_list_json=None,
@@ -527,6 +607,7 @@ def backup(code, drive, user):
         "file_mtime": file_mtime,
         "file_size": file_size,
         "record": record,
+        "overwritten_record": overwritten,
     }
 
 
@@ -537,14 +618,15 @@ def backup_all(drive, user="Admin"):
         status = backup_status("all_data")
         if not status["ready"]:
             raise ValueError(status["message"])
+        with closing(books.connect_existing(books.PROFILE_DB, "ro")) as db:
+            data_list, books_count, periods_count = _all_books_manifest(db)
+        last_data_dt = _last_data_date(item["book_code"] for item in data_list)
         result = archive.backup_all_books(mounted["letter"])
         final_zip = Path(result["backup_zip_path"])
         file_mtime = os.path.getmtime(final_zip)
         file_size = os.path.getsize(final_zip)
         now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
-        with closing(books.connect_existing(books.PROFILE_DB, "ro")) as db:
-            data_list, books_count, periods_count = _all_books_manifest(db)
-        record = _record_backup_history(
+        record, overwritten = _record_backup_history(
             backup_scope="all_data",
             book_code="",
             business_name=f"{books_count} Books",
@@ -554,6 +636,7 @@ def backup_all(drive, user="Admin"):
             file_name=final_zip.name,
             backup_user=(user or "").strip() or "Admin",
             backup_datetime=now_iso,
+            last_data_dt=last_data_dt,
             file_mtime=file_mtime,
             file_size=file_size,
             data_list_json=json.dumps(data_list),
@@ -569,6 +652,7 @@ def backup_all(drive, user="Admin"):
         "periods_count": periods_count,
         "data_list": data_list,
         "record": record,
+        "overwritten_record": overwritten,
     }
 
 
@@ -577,66 +661,9 @@ def refresh_history(scope="current_book", code=None):
     if scope not in ("current_book", "all_data"):
         raise ValueError("Invalid backup scope")
 
-    mounted_letters = {item["letter"] for item in list_mounted_drives()["drives"]}
     with books._active_lock, closing(books.connect_existing(books.PROFILE_DB)) as db:
-        rows = _query_history_rows(db, scope, code, limit=None)
-        groups = {}
-        for row in rows:
-            norm_dest = os.path.normpath(row["destination_path"]).rstrip("\\/")
-            key = (norm_dest.casefold(), row["file_name"].casefold())
-            groups.setdefault(key, []).append(row)
-
-        updates = []
-        live_count = 0
-        overwritten_count = 0
-        unavailable_count = 0
-
-        for group in groups.values():
-            sample = group[0]
-            dest = os.path.normpath(sample["destination_path"])
-            drive_letter = sample["drive"] or PureWindowsPath(dest).drive[:1].upper()
-            full_path = os.path.join(dest, sample["file_name"])
-
-            disk_mtime = None
-            if drive_letter in mounted_letters and os.path.isfile(full_path):
-                try:
-                    disk_mtime = os.path.getmtime(full_path)
-                except OSError:
-                    disk_mtime = None
-
-            if disk_mtime is None:
-                match = -1
-            else:
-                match = next(
-                    (
-                        idx
-                        for idx, row in enumerate(group)
-                        if row["file_mtime"] is not None
-                        and abs(float(row["file_mtime"]) - disk_mtime) <= 2.0
-                    ),
-                    -1,
-                )
-
-            for idx, row in enumerate(group):
-                if match < 0:
-                    new_status = "Unavailable"
-                elif idx == match:
-                    new_status = "Last & Live"
-                elif idx > match:
-                    new_status = "Overwritten"
-                else:
-                    new_status = "Unavailable"
-
-                if new_status == "Last & Live":
-                    live_count += 1
-                elif new_status == "Overwritten":
-                    overwritten_count += 1
-                else:
-                    unavailable_count += 1
-
-                if row["status"] != new_status:
-                    updates.append((new_status, row["id"]))
-
+        rows = _query_history_rows(db, scope, code)
+        updates = _check_history_files(rows)
         if updates:
             with db:
                 db.execute("BEGIN IMMEDIATE")
@@ -644,20 +671,20 @@ def refresh_history(scope="current_book", code=None):
                     db.execute("UPDATE backup_history SET status=? WHERE id=?", (new_status, row_id))
             books.sync_profile_mirror()
 
-        latest = _query_history_rows(db, scope, code, limit=10)
-
+    live_count = sum(row["status"] == "Last & Live" for row in rows)
+    no_information_count = len(rows) - live_count
     summary = {
-        "checked_locations": len(groups),
+        "checked_locations": len(rows),
         "live_count": live_count,
-        "overwritten_count": overwritten_count,
-        "unavailable_count": unavailable_count,
+        "overwritten_count": 0,
+        "no_information_count": no_information_count,
         "updated_count": len(updates),
     }
     message = (
         f"History refreshed: {summary['checked_locations']} location(s) checked "
-        f"({live_count} Last & Live, {overwritten_count} Overwritten, {unavailable_count} Unavailable)."
+        f"({live_count} Last & Live, 0 Overwritten, {no_information_count} No Information)."
     )
-    return {"records": latest, "summary": summary, "message": message}
+    return {"records": rows, "summary": summary, "message": message}
 
 
 def _open_explorer_foreground(path):
@@ -785,13 +812,17 @@ def open_folder(folder, scope=None, code=None):
     return {"opened": True, "path": norm_path, "foregrounded": foregrounded}
 
 
-def server_backup_download(scope, code=None):
-    if not archive.server_backup_mode():
-        raise ValueError("Server downloads are available in server mode only")
-    path = _expected_backup_zip(scope, "SERVER", code)
-    if not path.is_file():
-        raise FileNotFoundError("Backup ZIP file was not found. Create a backup first.")
-    return path
+def backup_download_available(scope, code, target_drive):
+    try:
+        return backup_zip_accessible(backup_download_path(scope, code, target_drive))
+    except OSError:
+        return False
+
+
+def backup_download_path(scope, code, target_drive):
+    drive = "SERVER" if target_drive.strip().upper() == "SERVER" else target_drive
+    mounted = _require_mounted_drive(drive)
+    return _expected_backup_zip(scope, mounted["letter"], code)
 
 
 def copy_file(file_path, scope=None, code=None):

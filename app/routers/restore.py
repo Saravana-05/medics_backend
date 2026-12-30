@@ -10,8 +10,8 @@ import os
 import secrets
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Lock
-from time import monotonic, sleep
+from hashlib import sha256
+from time import monotonic, sleep, time
 from typing import Literal
 from zipfile import BadZipFile, ZipFile
 
@@ -27,8 +27,8 @@ Mode = Literal["all", "year"]
 CHANGED = "The backup file has changed or is unavailable. Select a live backup after scanning."
 WRONG_MODE = "This filename does not match the selected backup mode. Select the appropriate tab."
 EXISTS = "Book already exists in the system. Creation restore cannot overwrite it."
-sessions = {}
-session_lock = Lock()
+SESSION_PREFIX = "restore_session:"
+SESSION_EXPIRED = "Session expired — please validate Super Password again"
 
 
 class Password(BaseModel):
@@ -41,18 +41,24 @@ def authorize(request: Password):
     if not secrets.compare_digest((configured if configured.strip() else "").encode(), request.password.encode()):
         raise HTTPException(403, "Invalid Super Password. Please try again.")
     token = secrets.token_urlsafe(32)
-    with session_lock:
-        now = monotonic()
-        for old in [key for key, expiry in sessions.items() if expiry <= now]:
-            del sessions[old]
-        sessions[token] = now + 1800
+    now = int(time())
+    # Store only a digest so every worker can verify the same session.
+    with closing(books.connect_existing(books.PROFILE_DB)) as db, db:
+        db.execute("DELETE FROM app_meta WHERE key GLOB ? AND CAST(value AS INTEGER) <= ?",
+                   (SESSION_PREFIX + "*", now))
+        db.execute("INSERT INTO app_meta (key, value) VALUES (?, ?)",
+                   (session_key(token), str(now + 1800)))
     return {"token": token}
 
 
+def session_key(token):
+    return SESSION_PREFIX + sha256(token.encode()).hexdigest()
+
+
 def authorized(x_restore_token: str = Header(default="")):
-    with session_lock:
-        if sessions.get(x_restore_token, 0) <= monotonic():
-            raise HTTPException(403, "Validate the Super Password to continue.")
+    expires = files.metadata(session_key(x_restore_token)) if x_restore_token else None
+    if not expires or int(expires) <= time():
+        raise HTTPException(403, SESSION_EXPIRED)
 
 
 guard = [Depends(authorized)]
@@ -76,12 +82,16 @@ def call(action, *args):
 
 
 def archive_paths(drive, mode, code=None):
-    if archive.server_backup_mode():
-        if drive != "SERVER":
-            raise ValueError("Select Server Storage.")
-    elif not drive.strip().rstrip(":").isalpha() or len(drive.strip().rstrip(":")) != 1:
+    if drive != "SERVER" and archive.server_backup_mode():
+        raise ValueError("Select Server Storage.")
+    if drive != "SERVER" and (not drive.strip().rstrip(":").isalpha() or len(drive.strip().rstrip(":")) != 1):
         raise ValueError("Select a valid drive.")
+    source = ("SERVER" if drive == "SERVER" else archive.source_drive()) if code is None else None
     for found_code, path in archive._backup_files(drive, "all" if mode == "all" else "local"):
+        if source is not None:
+            expected_folder = ("AllBack" if mode == "all" else found_code) + source
+            if path.parent.name.casefold() != expected_folder.casefold():
+                continue
         if mode == "all":
             suffix = "SERVER" if path.parent.name.casefold() == "allbackserver" else path.parent.name[-1:].upper()
             if path.parent.name.casefold() != ("AllBack" + suffix).casefold() or path.name.casefold() != ("All" + suffix + ".zip").casefold():
@@ -107,7 +117,7 @@ def period(row):
 def exists(registry, row):
     return (books.DATA_DIR / row["book_code"]).exists() or any(
         existing["book_code"] == row["book_code"] or period(existing) == period(row)
-        for existing in registry.execute("SELECT book_code, company_name, financial_year FROM books")
+        for existing in registry.execute("SELECT book_code, company_name, financial_year FROM books WHERE is_deleted = 0")
     )
 
 
@@ -133,7 +143,7 @@ def profile_rows(source, stage):
         return [dict(row) for row in db.execute("SELECT * FROM books")]
 
 
-def inspect_archive(path, mode, required_code=None):
+def inspect_archive(path, mode, required_code=None, drive=None):
     path = Path(path)
     if not path.is_absolute() or path.suffix.casefold() != ".zip":
         raise ValueError("Select an E-medix ZIP backup.")
@@ -156,7 +166,7 @@ def inspect_archive(path, mode, required_code=None):
     if backup_stamp(path).st_mtime_ns != stamp.st_mtime_ns:
         raise FileNotFoundError(CHANGED)
     with closing(books.connect_existing(books.PROFILE_DB, "ro")) as registry:
-        return [{"drive": "SERVER" if archive.server_backup_mode() else path.drive.rstrip(":").upper(), "folder_path": str(path.parent),
+        return [{"drive": drive or ("SERVER" if archive.server_backup_mode() else path.drive.rstrip(":").upper()), "folder_path": str(path.parent),
                  "file_name": path.name, "full_path": str(path), "mtime": stamp.st_mtime,
                  "modified_at": datetime.fromtimestamp(stamp.st_mtime).astimezone().isoformat(),
                  "status": "Last & Live", "exists_live": exists(registry, row),
@@ -171,7 +181,7 @@ def scan_drive(drive, mode, code=None):
     )
     for path in sorted(archive_paths(drive, mode, code), key=lambda item: (item != preferred, str(item).casefold())):
         try:
-            records.extend(inspect_archive(path, mode, code))
+            records.extend(inspect_archive(path, mode, code, drive))
         except (OSError, ValueError, BadZipFile, DatabaseError, KeyError, RuntimeError) as error:
             errors.append(f"{path.name}: {error}")
     return records, errors
@@ -189,8 +199,21 @@ class Inspect(BaseModel):
 
 @router.post("/scan-create", dependencies=guard)
 def scan_create(request: Scan):
-    call(files._require_mounted_drive, request.drive)
-    records, errors = call(scan_drive, request.drive, request.mode)
+    if request.drive == "ALL":
+        records, errors = [], []
+        locations = call(files.list_mounted_drives)
+        for drive in locations["drives"]:
+            if drive["letter"] == "SERVER" and locations["source_drive"] != "SERVER":
+                continue
+            try:
+                found, failures = scan_drive(drive["letter"], request.mode)
+            except (OSError, ValueError):
+                continue
+            records.extend(found)
+            errors.extend(failures)
+    else:
+        call(files._require_mounted_drive, request.drive)
+        records, errors = call(scan_drive, request.drive, request.mode)
     records.sort(key=lambda row: row["financial_year"], reverse=True)
     records.sort(key=lambda row: row["company_name"].casefold())
     return {"records": records, "errors": errors}
@@ -299,8 +322,8 @@ def restore_status(book_code: str | None = None, x_book_code: str = Header(defau
                 archive._prepare_database_replacement(target)
                 check_replace_access(target)
         except (OSError, ValueError, DatabaseError) as error:
-            return {"ready": False, "status_text": "File Open & Not Ready", "message": str(error)}
-    return {"ready": True, "status_text": "File Closed & Ready", "message": "Software and Data Status verified."}
+            return {**files.data_status(False), "message": str(error)}
+    return {**files.data_status(True), "message": "Software Location & Data Status verified."}
 
 
 class CurrentSource(BaseModel):
@@ -312,7 +335,11 @@ class CurrentSource(BaseModel):
 
 def verified_path(request):
     path = Path(request.full_path)
-    if not path.is_absolute() or path not in archive_paths("SERVER" if archive.server_backup_mode() else path.drive, "year", request.book_code):
+    if not path.is_absolute():
+        raise FileNotFoundError(CHANGED)
+    server_path = archive.archive_path(request.book_code, "SERVER")
+    drive = "SERVER" if path == server_path else path.drive
+    if path not in archive_paths(drive, "year", request.book_code):
         raise FileNotFoundError(CHANGED)
     return path, backup_stamp(path, request.expected_mtime)
 
@@ -339,7 +366,7 @@ def open_current_folder(request: Folder, x_book_code: str = Header(default="")):
         raise HTTPException(400, "Select the active book backup folder.")
     if not folder.is_dir() or folder.resolve() != folder:
         raise HTTPException(404, "The backup folder is unavailable.")
-    if not archive.server_backup_mode():
+    if request.drive != "SERVER":
         call(files._open_explorer_foreground, str(folder))
     return {"path": str(folder)}
 
@@ -386,6 +413,11 @@ def record_restore(code, book, backup):
         logger.warning("Could not update the restore ReadMe for %s", code)
 
 
+def update_deleted_book(registry, code, values):
+    assignments = ", ".join('"' + key.replace('"', '""') + '"=?' for key in values)
+    registry.execute("UPDATE books SET " + assignments + " WHERE book_code=?", (*values.values(), code))
+
+
 def create_from_backup(request):
     code = request.book_code
     path = Path(request.zip_path)
@@ -416,6 +448,7 @@ def create_from_backup(request):
         target = books.DATA_DIR / code
         destination = target / database.name
         published = committed = False
+        deleted = None
         try:
             with closing(books.connect_existing(books.PROFILE_DB)) as registry, registry:
                 registry.execute("BEGIN IMMEDIATE")
@@ -424,20 +457,27 @@ def create_from_backup(request):
                 values = {**metadata, "database_path": str(destination), "is_deleted": 0}
                 columns = [row["name"] for row in registry.execute("PRAGMA table_info(books)")
                            if row["name"] != "id" and row["name"] in values]
+                deleted = registry.execute("SELECT * FROM books WHERE book_code=? AND is_deleted=1", (code,)).fetchone()
                 payload.rename(target)
                 published = True
-                registry.execute(
-                    "INSERT INTO books (" + ", ".join('"' + key.replace('"', '""') + '"' for key in columns)
-                    + ") VALUES (" + ", ".join("?" for _ in columns) + ")",
-                    tuple(values[key] for key in columns),
-                )
+                if deleted is not None:
+                    update_deleted_book(registry, code, {key: values[key] for key in columns})
+                else:
+                    registry.execute(
+                        "INSERT INTO books (" + ", ".join('"' + key.replace('"', '""') + '"' for key in columns)
+                        + ") VALUES (" + ", ".join("?" for _ in columns) + ")",
+                        tuple(values[key] for key in columns),
+                    )
             committed = True
             books.sync_profile_mirror()
         except Exception:
             # Compensate only the row and directory created by this request.
             if committed:
                 with closing(books.connect_existing(books.PROFILE_DB)) as registry, registry:
-                    registry.execute("DELETE FROM books WHERE book_code=? AND database_path=?", (code, str(destination)))
+                    if deleted is not None:
+                        update_deleted_book(registry, code, {key: deleted[key] for key in columns})
+                    else:
+                        registry.execute("DELETE FROM books WHERE book_code=? AND database_path=?", (code, str(destination)))
             if published:
                 target.rename(payload)
             raise

@@ -29,6 +29,7 @@ class StaffProfile(PersonnelBase):
     country = Column(String(60))
     phone1 = Column(String(25))
     phone2 = Column(String(25))
+    user_group = Column(String(254), nullable=True)
     username = Column(String(254))
     latitude = Column(Float)
     longitude = Column(Float)
